@@ -25,6 +25,11 @@ import { ConfigTreeViewProvider } from './views/configTreeView';
 import { ProfilesTreeViewProvider } from './views/profilesTreeView';
 import { LayersTreeViewProvider } from './views/layersTreeView';
 import { FilesTreeViewProvider } from './views/filesTreeView';
+import {
+    CAPABILITY_SEARCH_VIEW_TYPE,
+    CapabilitySearchViewProvider,
+    formatCapabilitySearchStatus,
+} from './views/capabilitySearchView';
 import { StagedTreeExpandController } from './views/stagedTreeExpand';
 import {
     loadCapabilityDetailModel,
@@ -35,7 +40,6 @@ import {
     extractLayerPath,
     extractRepoId,
     readManagedViewsState,
-    writeManagedViewsState,
 } from './commands/commandHelpers';
 import { CapabilityDetailsPanelManager } from './views/capabilityDetailsPanel';
 import { createRepoUpdateScheduler } from './repoUpdateScheduler';
@@ -48,6 +52,8 @@ import { createLayerTreeCheckboxIdleRefreshScheduler } from './layerTreeCheckbox
 
 type FilesViewMode = 'unified' | 'repoTree';
 type LayersViewMode = 'flat' | 'tree';
+
+const CAPABILITY_SEARCH_DEBOUNCE_MS = 70;
 
 type SearchPreparedTreeProvider<T extends vscode.TreeItem> = {
     getChildren(element?: T): T[];
@@ -211,131 +217,13 @@ async function openTreeViewFilter<T extends vscode.TreeItem>(
     await vscode.commands.executeCommand('list.find');
 }
 
-function waitForTreeViewRefresh(): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, 150));
-}
-
-async function focusFirstTreeItem<T extends vscode.TreeItem>(
-    treeView: vscode.TreeView<T>,
-    provider: SearchPreparedTreeProvider<T>,
-): Promise<void> {
-    const firstItem = provider.getChildren()[0];
-    if (!firstItem) {
-        return;
-    }
-
-    await treeView.reveal(firstItem, { focus: true, select: false, expand: false });
-}
-
-let layersNativeFilterPreviousMode: LayersViewMode | undefined;
-
-async function restoreLayersViewModeAfterFilter(
-    provider: LayersTreeViewProvider,
-): Promise<void> {
-    const previousMode = layersNativeFilterPreviousMode;
-    layersNativeFilterPreviousMode = undefined;
-
-    if (!previousMode) {
-        return;
-    }
-
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!workspaceRoot) {
-        return;
-    }
-
-    const currentMode = readManagedViewsState(workspaceRoot).layersViewMode;
-    if (currentMode === previousMode) {
-        return;
-    }
-
-    writeManagedViewsState(workspaceRoot, { layersViewMode: previousMode });
-    await vscode.commands.executeCommand('setContext', 'metaflow.layersViewMode', previousMode);
-    provider.refresh();
-}
-
-async function openLayersTreeFilter<T extends vscode.TreeItem>(
-    treeView: vscode.TreeView<T>,
-    provider: LayersTreeViewProvider & SearchPreparedTreeProvider<T>,
-): Promise<void> {
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (workspaceRoot) {
-        const currentMode = readManagedViewsState(workspaceRoot).layersViewMode;
-        layersNativeFilterPreviousMode ??= currentMode;
-        if (currentMode !== 'flat') {
-            writeManagedViewsState(workspaceRoot, { layersViewMode: 'flat' });
-            await vscode.commands.executeCommand('setContext', 'metaflow.layersViewMode', 'flat');
-            provider.refresh();
-        }
-    }
-
-    await vscode.commands.executeCommand('workbench.view.extension.metaflow-container');
-
-    try {
-        await vscode.commands.executeCommand('metaflow-layers.focus');
-    } catch {
-        // Fall back to the current sidebar focus when the generated focus command is unavailable.
-    }
-
-    await waitForTreeViewRefresh();
-
-    try {
-        await vscode.commands.executeCommand('workbench.actions.treeView.metaflow-layers.collapseAll');
-    } catch {
-        // Some VS Code hosts may not expose generated collapse-all commands.
-    }
-
-    await waitForTreeViewRefresh();
-    await focusFirstTreeItem(treeView, provider).catch((error: unknown) => {
-        logWarn(`MetaFlow: Tree search focus failed: ${String(error)}`);
-    });
-    await waitForTreeViewRefresh();
-    await vscode.commands.executeCommand('list.focusFirst');
-    await waitForTreeViewRefresh();
-
-    await vscode.commands.executeCommand('setContext', 'metaflow.layersNativeFilterActive', true);
-    try {
-        await vscode.commands.executeCommand('list.find');
-    } catch (error: unknown) {
-        await restoreLayersViewModeAfterFilter(provider);
-        await vscode.commands.executeCommand(
-            'setContext',
-            'metaflow.layersNativeFilterActive',
-            false,
-        );
-        throw error;
-    }
-}
-
-async function clearLayersTreeFilter(provider: LayersTreeViewProvider): Promise<void> {
-    try {
-        await vscode.commands.executeCommand('list.closeFind');
-    } catch {
-        // Some hosts may not have a focused list find widget when clearing from the title action.
-    }
-
-    try {
-        await restoreLayersViewModeAfterFilter(provider);
-    } finally {
-        await vscode.commands.executeCommand(
-            'setContext',
-            'metaflow.layersNativeFilterActive',
-            false,
-        );
-    }
-
-    try {
-        await vscode.commands.executeCommand('metaflow-layers.focus');
-    } catch {
-        // Fall back to the current sidebar focus when the generated focus command is unavailable.
-    }
-}
-
 // ── Activation ─────────────────────────────────────────────────────
 
 export function activate(context: vscode.ExtensionContext): void {
     logInfo('MetaFlow extension activating...');
-    void vscode.commands.executeCommand('setContext', 'metaflow.layersNativeFilterActive', false);
+    void vscode.commands.executeCommand('setContext', 'metaflow.layersSearchOpen', false);
+    void vscode.commands.executeCommand('setContext', 'metaflow.layersSearchHasQuery', false);
+    void vscode.commands.executeCommand('setContext', 'metaflow.layersSearchHasResults', false);
 
     // Read log level from settings
     const logLevel = vscode.workspace
@@ -455,6 +343,187 @@ export function activate(context: vscode.ExtensionContext): void {
         treeDataProvider: filesTreeViewProvider,
     });
 
+    let capabilitySearchOpen = false;
+    let capabilitySearchRawQuery = '';
+    let capabilitySearchDebounceHandle: ReturnType<typeof setTimeout> | undefined;
+    let applyingCapabilitySearchQuery = false;
+
+    const cancelCapabilitySearchDebounce = (): void => {
+        if (capabilitySearchDebounceHandle !== undefined) {
+            clearTimeout(capabilitySearchDebounceHandle);
+            capabilitySearchDebounceHandle = undefined;
+        }
+    };
+
+    let capabilitySearchViewProvider: CapabilitySearchViewProvider;
+
+    const syncCapabilitySearchPresentation = (): void => {
+        const hasQuery = capabilitySearchRawQuery.trim().length > 0;
+        const matchCount = hasQuery ? layersTreeViewProvider.getSearchMatchCount() : 0;
+        const hasResults = hasQuery && matchCount > 0;
+
+        capabilitySearchViewProvider.setResults({
+            matchCount: hasQuery ? matchCount : undefined,
+            status: hasQuery ? formatCapabilitySearchStatus(matchCount) : undefined,
+            busy: false,
+        });
+        layersTreeView.description = hasQuery
+            ? `${matchCount} ${matchCount === 1 ? 'match' : 'matches'}`
+            : undefined;
+        layersTreeView.message = hasQuery && matchCount === 0
+            ? 'No capabilities match this search.'
+            : undefined;
+
+        void vscode.commands.executeCommand(
+            'setContext',
+            'metaflow.layersSearchHasQuery',
+            hasQuery,
+        );
+        void vscode.commands.executeCommand(
+            'setContext',
+            'metaflow.layersSearchHasResults',
+            hasResults,
+        );
+    };
+
+    const applyCapabilitySearchQuery = (): void => {
+        cancelCapabilitySearchDebounce();
+        applyingCapabilitySearchQuery = true;
+        try {
+            layersTreeViewProvider.setSearchQuery(capabilitySearchRawQuery);
+        } finally {
+            applyingCapabilitySearchQuery = false;
+        }
+        syncCapabilitySearchPresentation();
+    };
+
+    const queueCapabilitySearchQuery = (query: string): void => {
+        capabilitySearchRawQuery = query;
+        capabilitySearchViewProvider.setQuery(query);
+        cancelCapabilitySearchDebounce();
+
+        if (query.trim().length === 0) {
+            applyCapabilitySearchQuery();
+            return;
+        }
+
+        capabilitySearchViewProvider.setResults({
+            matchCount: undefined,
+            status: 'Filtering capabilities…',
+            busy: true,
+        });
+        layersTreeView.description = 'Filtering…';
+        void vscode.commands.executeCommand(
+            'setContext',
+            'metaflow.layersSearchHasQuery',
+            true,
+        );
+
+        capabilitySearchDebounceHandle = setTimeout(() => {
+            capabilitySearchDebounceHandle = undefined;
+            applyCapabilitySearchQuery();
+        }, CAPABILITY_SEARCH_DEBOUNCE_MS);
+    };
+
+    const clearCapabilitySearchQuery = (): void => {
+        capabilitySearchRawQuery = '';
+        capabilitySearchViewProvider.setQuery('');
+        applyCapabilitySearchQuery();
+        capabilitySearchViewProvider.focus({ select: false });
+    };
+
+    const focusFirstCapabilitySearchResult = async (): Promise<void> => {
+        if (capabilitySearchDebounceHandle !== undefined) {
+            applyCapabilitySearchQuery();
+        }
+
+        const firstResult = layersTreeViewProvider.getFirstSearchResult();
+        if (!firstResult) {
+            capabilitySearchViewProvider.focus({ select: false });
+            return;
+        }
+
+        try {
+            await layersTreeView.reveal(firstResult, {
+                expand: false,
+                focus: true,
+                select: true,
+            });
+        } catch (error: unknown) {
+            // A refresh can invalidate a projected result between keydown and reveal.
+            // Keep search usable and let the next query/result projection take over.
+            logWarn(`MetaFlow: Capability search result focus failed: ${String(error)}`);
+            capabilitySearchViewProvider.focus({ select: false });
+        }
+    };
+
+    const closeCapabilitySearch = async (): Promise<void> => {
+        cancelCapabilitySearchDebounce();
+        capabilitySearchOpen = false;
+        capabilitySearchRawQuery = '';
+        capabilitySearchViewProvider.updateState({
+            query: '',
+            matchCount: undefined,
+            status: undefined,
+            busy: false,
+        });
+        layersTreeViewProvider.setSearchQuery(undefined);
+        layersTreeView.description = undefined;
+        layersTreeView.message = undefined;
+
+        await vscode.commands.executeCommand('setContext', 'metaflow.layersSearchHasQuery', false);
+        await vscode.commands.executeCommand(
+            'setContext',
+            'metaflow.layersSearchHasResults',
+            false,
+        );
+        await vscode.commands.executeCommand('setContext', 'metaflow.layersSearchOpen', false);
+
+        try {
+            await vscode.commands.executeCommand('metaflow-layers.focus');
+        } catch {
+            // The generated focus command may be unavailable while the view container is hidden.
+        }
+    };
+
+    const closeCapabilitySearchSafely = (): void => {
+        void closeCapabilitySearch().catch((error: unknown) => {
+            logWarn(`MetaFlow: Closing capability search failed: ${String(error)}`);
+        });
+    };
+
+    capabilitySearchViewProvider = new CapabilitySearchViewProvider({
+        onDidChangeQuery: queueCapabilitySearchQuery,
+        onDidClear: clearCapabilitySearchQuery,
+        onDidClose: closeCapabilitySearchSafely,
+        onDidFocusFirstResult: () => {
+            void focusFirstCapabilitySearchResult().catch((error: unknown) => {
+                logWarn(`MetaFlow: Capability search focus failed: ${String(error)}`);
+                capabilitySearchViewProvider.focus({ select: false });
+            });
+        },
+        onDidDispose: () => {
+            if (capabilitySearchOpen) {
+                closeCapabilitySearchSafely();
+            }
+        },
+    });
+
+    const openCapabilitySearch = async (): Promise<void> => {
+        if (!capabilitySearchOpen) {
+            capabilitySearchOpen = true;
+            await vscode.commands.executeCommand('setContext', 'metaflow.layersSearchOpen', true);
+        }
+
+        await vscode.commands.executeCommand('workbench.view.extension.metaflow-container');
+        try {
+            await vscode.commands.executeCommand(`${CAPABILITY_SEARCH_VIEW_TYPE}.focus`);
+        } catch {
+            // The provider retains the focus request until VS Code resolves the view.
+        }
+        capabilitySearchViewProvider.focus();
+    };
+
     const layersExpandController = new StagedTreeExpandController(
         layersTreeView,
         layersTreeViewProvider,
@@ -469,10 +538,31 @@ export function activate(context: vscode.ExtensionContext): void {
     context.subscriptions.push(
         configTreeView,
         vscode.window.registerTreeDataProvider('metaflow-profiles', profilesTreeViewProvider),
+        vscode.window.registerWebviewViewProvider(
+            CAPABILITY_SEARCH_VIEW_TYPE,
+            capabilitySearchViewProvider,
+            { webviewOptions: { retainContextWhenHidden: true } },
+        ),
+        capabilitySearchViewProvider,
         layersTreeView,
         filesTreeView,
         layersExpandController,
         filesExpandController,
+        layersTreeViewProvider.onDidChangeTreeData(() => {
+            if (
+                capabilitySearchOpen &&
+                !applyingCapabilitySearchQuery &&
+                capabilitySearchDebounceHandle === undefined &&
+                capabilitySearchRawQuery.trim().length > 0
+            ) {
+                syncCapabilitySearchPresentation();
+            }
+        }),
+        {
+            dispose: () => {
+                cancelCapabilitySearchDebounce();
+            },
+        },
     );
 
     context.subscriptions.push(
@@ -503,10 +593,10 @@ export function activate(context: vscode.ExtensionContext): void {
             await revealAll(filesTreeView, filesTreeViewProvider);
         }),
         vscode.commands.registerCommand('metaflow.openLayersFilter', async () => {
-            await openLayersTreeFilter(layersTreeView, layersTreeViewProvider);
+            await openCapabilitySearch();
         }),
         vscode.commands.registerCommand('metaflow.clearLayersFilter', async () => {
-            await clearLayersTreeFilter(layersTreeViewProvider);
+            await closeCapabilitySearch();
         }),
         vscode.commands.registerCommand('metaflow.openFilesFilter', async () => {
             await openTreeViewFilter('metaflow-files', filesTreeView, filesTreeViewProvider);

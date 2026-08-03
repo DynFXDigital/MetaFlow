@@ -104,6 +104,8 @@ type LayersTreeViewModule = {
         getChildren(element?: MockLayerTreeItem): MockLayerTreeItem[];
         getExpandAllStrategy(): string;
         getSearchQuery(): string | undefined;
+        getSearchMatchCount(): number;
+        getFirstSearchResult(): MockLayerTreeItem | undefined;
         getPendingCapabilityCheckboxSequence(): number;
         getStagedExpandPlan(): {
             stageOne: MockLayerTreeItem[];
@@ -1078,11 +1080,26 @@ suite('LayersTreeView – artifact-type children', () => {
 
         provider.setSearchQuery('developer');
 
+        const [repoItem] = provider.getChildren();
+        const [capabilitiesRoot] = provider.getChildren(repoItem);
+        const [developerTools] = provider.getChildren(capabilitiesRoot);
+
         assert.deepStrictEqual(
-            provider.getChildren().map((item) => String(item.label)),
-            ['Developer Tools'],
-            'search should surface the descendant capability under a mixed parent node',
+            [repoItem, capabilitiesRoot, developerTools].map((item) => String(item.label)),
+            ['repo1', 'Capabilities Root', 'Developer Tools'],
+            'search should retain the repository and mixed capability ancestor path',
         );
+        assert.strictEqual(
+            capabilitiesRoot.checkboxState,
+            undefined,
+            'a non-matching capability retained only as context should not expose a checkbox',
+        );
+        assert.strictEqual(
+            developerTools.checkboxState,
+            1,
+            'the matching descendant capability should remain actionable',
+        );
+        assert.strictEqual(provider.getParent(developerTools), capabilitiesRoot);
     });
 
     test('LTV-AT-12: single-repo tree mode shows artifact-type children for layer nodes', () => {
@@ -2741,7 +2758,7 @@ suite('LayersTreeView – artifact-type children', () => {
         assert.deepStrictEqual(provider.getStagedExpandPlan(), { stageOne: [], stageTwo: [] });
     });
 
-    test('LTV-SCH-01: tree search keeps matching capabilities without expanding artifact rows', () => {
+    test('LTV-SCH-01: tree search projects matching capabilities with ancestors and stable session IDs', () => {
         const { LayersTreeViewProvider } = loadLayersTreeView();
         const config = {
             metadataRepos: [{ id: 'repo1', name: 'CoreMeta', localPath: '/repo1' }],
@@ -2774,40 +2791,95 @@ suite('LayersTreeView – artifact-type children', () => {
             () => 'tree',
         );
 
-        provider.setSearchQuery('developer');
+        provider.setSearchQuery('  developer   tooling ');
 
+        const [repoItem] = provider.getChildren();
+        const [capabilitiesFolder] = provider.getChildren(repoItem);
+        const [devtoolsFolder] = provider.getChildren(capabilitiesFolder);
+        const [developerTooling] = provider.getChildren(devtoolsFolder);
+
+        assert.strictEqual(provider.getSearchQuery(), 'developer tooling');
         assert.deepStrictEqual(
-            provider.getChildren().map((item) => String(item.label)),
-            ['Developer Tooling'],
-            'only matching capability rows should remain visible',
+            [repoItem, capabilitiesFolder, devtoolsFolder, developerTooling].map((item) =>
+                String(item.label),
+            ),
+            ['CoreMeta', 'capabilities', 'devtools', 'Developer Tooling'],
+            'the filtered tree should retain the complete path to the matching capability',
         );
+        assert.strictEqual(provider.getSearchMatchCount(), 1);
+        assert.strictEqual(provider.getFirstSearchResult(), developerTooling);
+        assert.strictEqual(repoItem.checkboxState, undefined);
+        assert.strictEqual(capabilitiesFolder.checkboxState, undefined);
+        assert.strictEqual(devtoolsFolder.checkboxState, undefined);
         assert.strictEqual(
-            provider.getChildren()[0].collapsibleState,
+            developerTooling.checkboxState,
+            1,
+            'the matching capability should retain its actionable checkbox',
+        );
+        assert.ok(developerTooling.command, 'the matching capability should retain its command');
+        assert.strictEqual(
+            developerTooling.collapsibleState,
             0,
-            'matching capability should not be expandable into artifact rows while filtered',
+            'artifact-only children must not make a search result expandable',
         );
         assert.deepStrictEqual(
-            provider.getChildren(provider.getChildren()[0]).map((item) => String(item.label)),
+            provider.getChildren(developerTooling),
             [],
-            'capabilities search should not reveal artifact rows under matching capabilities',
+            'capability search must not reveal artifact rows',
+        );
+        assert.strictEqual(provider.getParent(developerTooling), devtoolsFolder);
+        assert.ok(repoItem.id?.includes('|search:'), 'search IDs should use a distinct namespace');
+
+        const initialRepoId = repoItem.id;
+        const initialCapabilityId = developerTooling.id;
+        provider.setSearchQuery('tooling');
+        const refinedRepo = provider.getChildren()[0];
+        const refinedCapability = provider.getChildren(
+            provider.getChildren(provider.getChildren(refinedRepo)[0])[0],
+        )[0];
+        assert.strictEqual(
+            refinedRepo,
+            repoItem,
+            'query refinement should reuse the cached search index rather than rebuild rows',
+        );
+        assert.strictEqual(refinedCapability, developerTooling);
+        assert.strictEqual(refinedRepo.id, initialRepoId);
+        assert.strictEqual(
+            refinedCapability.id,
+            initialCapabilityId,
+            'query refinement should preserve result IDs within one search session',
         );
 
         provider.setSearchQuery('service');
-        assert.deepStrictEqual(
-            provider.getChildren().map((item) => String(item.label)),
-            ['Runtime Service'],
-            'previous matching capabilities should be removed as the query changes',
-        );
+        const serviceRepo = provider.getChildren()[0];
+        const serviceCapabilities = provider.getChildren(serviceRepo)[0];
+        const runtimeFolder = provider.getChildren(serviceCapabilities)[0];
+        const runtimeService = provider.getChildren(runtimeFolder)[0];
+        assert.strictEqual(serviceRepo.id, initialRepoId);
+        assert.strictEqual(String(runtimeService.label), 'Runtime Service');
+        assert.strictEqual(provider.getSearchMatchCount(), 1);
 
         provider.setSearchQuery('instructions');
         assert.deepStrictEqual(
-            provider.getChildren().map((item) => String(item.label)),
+            provider.getChildren(),
             [],
             'artifact-only matches should not keep non-matching capabilities visible',
         );
+        assert.strictEqual(provider.getSearchMatchCount(), 0);
+        assert.strictEqual(provider.getFirstSearchResult(), undefined);
+
+        provider.setSearchQuery(undefined);
+        const [restoredRepo] = provider.getChildren();
+        assert.strictEqual(provider.getSearchQuery(), undefined);
+        assert.ok(!restoredRepo.id?.includes('|search:'));
+        assert.strictEqual(
+            restoredRepo.checkboxState,
+            1,
+            'clearing search should restore the normal tree checkbox presentation',
+        );
     });
 
-    test('LTV-SCH-02: tree search omits disabled repository and layer matches', () => {
+    test('LTV-SCH-02: tree search includes disabled repository and layer matches', () => {
         const { LayersTreeViewProvider } = loadLayersTreeView();
         const config = {
             metadataRepos: [
@@ -2852,10 +2924,118 @@ suite('LayersTreeView – artifact-type children', () => {
 
         provider.setSearchQuery('tooling');
 
+        const visibleItems: MockLayerTreeItem[] = [];
+        const visit = (items: MockLayerTreeItem[]): void => {
+            for (const item of items) {
+                visibleItems.push(item);
+                visit(provider.getChildren(item));
+            }
+        };
+        visit(provider.getChildren());
+        const matchingCapabilities = visibleItems.filter(
+            (item) => typeof item.layerIndex === 'number',
+        );
+
         assert.deepStrictEqual(
             provider.getChildren().map((item) => String(item.label)),
-            ['Active Tooling'],
-            'search should only surface active capability matches',
+            ['CoreMeta', 'PausedMeta'],
+            'repositories should remain as context for matches regardless of enablement',
         );
+        assert.deepStrictEqual(
+            matchingCapabilities.map((item) => String(item.label)),
+            ['Active Tooling', 'Disabled Layer Tooling', 'Disabled Repo Tooling'],
+            'disabled capabilities should remain findable so users can enable them',
+        );
+        assert.deepStrictEqual(
+            matchingCapabilities.map((item) => item.checkboxState),
+            [1, 0, 0],
+            'matching capabilities should retain their current actionable checkbox state',
+        );
+        assert.ok(
+            visibleItems
+                .filter((item) => typeof item.layerIndex !== 'number')
+                .every((item) => item.checkboxState === undefined),
+            'all structural ancestors should be noninteractive while filtered',
+        );
+        assert.strictEqual(provider.getSearchMatchCount(), 3);
+    });
+
+    test('LTV-SCH-03: very broad tree search limits automatic expansion without dropping matches', () => {
+        const { LayersTreeViewProvider } = loadLayersTreeView();
+        const layerSources = Array.from({ length: 201 }, (_, index) => ({
+            repoId: 'repo1',
+            path: `capabilities/group-${String(index).padStart(3, '0')}/tooling`,
+        }));
+        const capabilityByLayer = Object.fromEntries(
+            layerSources.map((source, index) => [
+                `${source.repoId}/${source.path}`,
+                { name: `Tooling Capability ${String(index).padStart(3, '0')}` },
+            ]),
+        );
+        const provider = new LayersTreeViewProvider(
+            makeState(
+                {
+                    metadataRepos: [{ id: 'repo1', name: 'CoreMeta', localPath: '/repo1' }],
+                    layerSources,
+                },
+                [],
+                capabilityByLayer,
+            ),
+            () => 'tree',
+        );
+
+        provider.setSearchQuery('tooling');
+
+        const [repoItem] = provider.getChildren();
+        const [capabilitiesFolder] = provider.getChildren(repoItem);
+        const groupFolders = provider.getChildren(capabilitiesFolder);
+        assert.strictEqual(provider.getSearchMatchCount(), 201);
+        assert.strictEqual(groupFolders.length, 201, 'broad search must not truncate branches');
+        assert.strictEqual(repoItem.collapsibleState, 2);
+        assert.strictEqual(
+            capabilitiesFolder.collapsibleState,
+            1,
+            'a result set above the broad-search threshold should auto-expand only repository roots',
+        );
+        assert.ok(
+            groupFolders.every((item) => item.collapsibleState === 1),
+            'deeper broad-result branches should start collapsed to limit rendered rows',
+        );
+    });
+
+    test('LTV-SCH-04: flat-mode search filters result rows without changing modes', () => {
+        const { LayersTreeViewProvider } = loadLayersTreeView();
+        const config = {
+            metadataRepos: [{ id: 'repo1', name: 'CoreMeta', localPath: '/repo1' }],
+            layerSources: [
+                { repoId: 'repo1', path: 'capabilities/devtools/tooling' },
+                { repoId: 'repo1', path: 'capabilities/runtime/service' },
+            ],
+        };
+        const capabilityByLayer = {
+            'repo1/capabilities/devtools/tooling': { name: 'Developer Tooling' },
+            'repo1/capabilities/runtime/service': { name: 'Runtime Service' },
+        };
+        const mode: 'tree' | 'flat' = 'flat';
+        const provider = new LayersTreeViewProvider(
+            makeState(config, [], capabilityByLayer),
+            () => mode,
+        );
+
+        provider.setSearchQuery('developer');
+
+        const matches = provider.getChildren();
+        assert.deepStrictEqual(matches.map((item) => String(item.label)), ['Developer Tooling']);
+        assert.strictEqual(provider.getSearchMatchCount(), 1);
+        assert.strictEqual(
+            provider.getFirstSearchResult()?.id,
+            matches[0].id,
+            'first-result lookup should resolve the same stable flat row identity',
+        );
+        assert.strictEqual(mode, 'flat', 'search must not rewrite the active view mode');
+
+        provider.setSearchQuery('missing');
+        assert.deepStrictEqual(provider.getChildren(), []);
+        assert.strictEqual(provider.getSearchMatchCount(), 0);
     });
 });

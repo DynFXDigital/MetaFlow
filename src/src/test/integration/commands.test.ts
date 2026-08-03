@@ -2922,7 +2922,7 @@ suite('Command Execution', function () {
         }
     });
 
-    test('toggleLayer resolves layer identity from a tree item id when checkbox events omit custom fields', async function () {
+    test('toggleLayer resolves a filtered tree item id when checkbox events omit custom fields', async function () {
         this.timeout(15000);
 
         const configPath = path.join(workspaceRoot, '.metaflow', 'config.jsonc');
@@ -2959,7 +2959,7 @@ suite('Command Execution', function () {
             await vscode.commands.executeCommand('metaflow.refresh');
 
             await vscode.commands.executeCommand('metaflow.toggleLayer', {
-                id: 'tree:layer:primary:standards/sdlc',
+                id: 'tree:layer:primary:standards/sdlc|search:1',
                 contextValue: 'layer',
                 checked: false,
             });
@@ -2976,7 +2976,7 @@ suite('Command Execution', function () {
             assert.deepStrictEqual(
                 updatedConfig.profiles?.default?.enabledCapabilities,
                 [],
-                'Tree item ids should be enough to toggle a layer when VS Code omits custom event fields',
+                'Search-session tree item ids should toggle the underlying layer when VS Code omits custom event fields',
             );
         } finally {
             fs.writeFileSync(configPath, originalConfig, 'utf-8');

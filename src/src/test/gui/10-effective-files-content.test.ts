@@ -13,7 +13,14 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { SideBarView, Workbench, InputBox } from 'vscode-extension-tester';
+import { By } from 'selenium-webdriver';
+import {
+    SideBarView,
+    Workbench,
+    InputBox,
+    VSBrowser,
+    WebviewView,
+} from 'vscode-extension-tester';
 import {
     STARTUP_TIMEOUT,
     WAIT_TIMEOUT,
@@ -58,7 +65,9 @@ suite('Effective Files Tree Content', function () {
     });
 
     afterEach(async () => {
+        await VSBrowser.instance.driver.switchTo().defaultContent();
         await dismissActiveInput();
+        await new Workbench().executeCommand('MetaFlow: Close Capabilities Search');
         fs.writeFileSync(CONFIG_PATH, originalConfig, 'utf-8');
         await sleep(1_000);
     });
@@ -172,11 +181,10 @@ suite('Effective Files Tree Content', function () {
 
     // ── Filter / search ──────────────────────────────────────────────────────
 
-    // The filter commands run VS Code's native tree-search widget (list.find),
-    // not a QuickInput. vscode-extension-tester does not reliably capture that
-    // inline widget as an InputBox, so these smoke tests degrade gracefully when
-    // the widget is not captured (mirroring 17-filter-tree.test.ts). Result-level
-    // filter verification lives in suite 17.
+    // Effective Files retains VS Code's native tree-search widget (list.find),
+    // which vscode-extension-tester does not reliably capture as an InputBox.
+    // Capabilities uses MetaFlow's WebviewView input and is exercised directly;
+    // result-level hierarchy and lifecycle coverage lives in suite 17.
 
     test('MetaFlow: Filter Effective Files command opens a filter widget', async () => {
         const workbench = new Workbench();
@@ -212,37 +220,39 @@ suite('Effective Files Tree Content', function () {
         assert.ok(section, 'Effective Files section missing after filter cancel');
     });
 
-    test('MetaFlow: Filter Capabilities command opens a filter widget', async () => {
+    test('MetaFlow: Search Capabilities command opens the compact sidebar input', async () => {
         const workbench = new Workbench();
-        await workbench.executeCommand('MetaFlow: Filter Capabilities');
+        await workbench.executeCommand('MetaFlow: Search Capabilities');
 
-        let input: InputBox | undefined;
-        try {
-            input = await InputBox.create(INTERACTION_TIMEOUT);
-        } catch {
-            return;
-        }
-        await input.cancel();
+        const searchSection = await getSection(sideBar, 'Search Capabilities');
+        await expandSection(searchSection);
+        const searchView = new WebviewView(searchSection);
+        await searchView.switchToFrame(INTERACTION_TIMEOUT);
+        const input = await searchView.findWebElement(By.id('capability-search-input'));
+        assert.ok(await input.isDisplayed(), 'Capability search input should be visible');
+        await searchView.switchBack();
     });
 
-    test('Filter Capabilities input accepts text without crashing', async () => {
+    test('Search Capabilities input accepts text and reports results', async () => {
         const workbench = new Workbench();
-        await workbench.executeCommand('MetaFlow: Filter Capabilities');
+        await workbench.executeCommand('MetaFlow: Search Capabilities');
 
-        let input: InputBox | undefined;
-        try {
-            input = await InputBox.create(INTERACTION_TIMEOUT);
-        } catch {
-            return;
-        }
-
-        await input.setText('sdlc');
-        await sleep(500);
-        await input.cancel();
-        await sleep(500);
+        const searchSection = await getSection(sideBar, 'Search Capabilities');
+        await expandSection(searchSection);
+        const searchView = new WebviewView(searchSection);
+        await searchView.switchToFrame(INTERACTION_TIMEOUT);
+        const input = await searchView.findWebElement(By.id('capability-search-input'));
+        await input.sendKeys('sdlc');
+        await sleep(800);
+        const status = await searchView.findWebElement(By.id('capability-search-status'));
+        assert.ok(
+            (await status.getText()).includes('match'),
+            'Capability search should report its result count',
+        );
+        await searchView.switchBack();
 
         const section = await getSection(sideBar, 'Capabilities');
-        assert.ok(section, 'Capabilities section missing after filter cancel');
+        assert.ok(section, 'Capabilities section missing after searching');
     });
 
     // ── Expand / collapse Effective Files ────────────────────────────────────

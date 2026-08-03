@@ -158,6 +158,17 @@ Artifact-type rows such as `instructions`, `prompts`, `agents`, and `skills` can
 - Browse rows prefer frontmatter or manifest display names when available.
 - Browse tooltips retain the canonical artifact path and description so friendly labels do not hide the internal identifier.
 
+### Capabilities search
+
+Use the search action in the Capabilities view title or press `Ctrl+F` (`Cmd+F` on macOS) while the view is focused. MetaFlow opens a compact search control in the sidebar and filters the complete capability model without changing the saved view mode.
+
+- Tree-mode results retain matching repository and folder paths while unrelated branches are removed.
+- Capabilities remain searchable even when their normal tree branches have never been expanded.
+- Enabled and disabled capabilities are included so a filtered result can be toggled directly.
+- Structural repository and folder checkboxes are disabled while filtered because their hidden descendant scope would be ambiguous.
+- Broad result sets remain complete but start less deeply expanded to keep the view responsive.
+- Press `Down Arrow` or `Enter` in the search input to focus the first result, or press `Escape` to close search and restore the normal tree.
+
 ### Optional `METAFLOW.md` per repository root
 
 Metadata repository roots may include `METAFLOW.md` to provide repository-level metadata consumed by MetaFlow tooltips.

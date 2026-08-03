@@ -1,28 +1,30 @@
 /**
- * GUI tests — Tree filter result verification (v0.2.0).
+ * GUI tests — Tree search/filter result verification (v0.2.0).
  *
  * Extends the basic filter smoke tests in 10-effective-files-content.test.ts by
  * verifying that the Capabilities and Effective Files filter commands actually
- * narrow the visible tree items, and that clearing the filter (pressing Escape)
- * restores the full item set.
+ * narrow the visible tree items and restore normal presentation on clear/close.
  *
- * Both filter commands open VS Code's native tree search widget (list.find),
- * which filters items in real-time as the user types. vscode-extension-tester
- * captures this widget via InputBox. Tree items not matching the current filter
- * term are hidden from the visible item list, which is what these tests assert.
+ * Capabilities search uses MetaFlow's compact WebviewView and preserves the
+ * active tree/flat presentation while projecting matches. Effective Files still
+ * uses VS Code's native tree search widget (list.find).
  *
- * Strategy:
- *  1. Type a term that matches only one capability (e.g. "sdlc")
- *  2. Wait 600ms for the tree to filter in real-time
- *  3. Assert the matching item is visible and the non-matching item is not
- *  4. Cancel (Escape) to clear the filter
- *  5. Assert all items have returned
+ * Capability coverage exercises the retained webview state, result hierarchy,
+ * clear behavior, view-mode preservation, Escape close, and empty results.
  */
 
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { SideBarView, Workbench, InputBox } from 'vscode-extension-tester';
+import { By, Key, WebElement } from 'selenium-webdriver';
+import {
+    SideBarView,
+    Workbench,
+    InputBox,
+    ViewSection,
+    VSBrowser,
+    WebviewView,
+} from 'vscode-extension-tester';
 import {
     STARTUP_TIMEOUT,
     WAIT_TIMEOUT,
@@ -31,6 +33,7 @@ import {
     openMetaFlowSidebar,
     getSection,
     expandSection,
+    expandAllItems,
     waitForSectionReady,
     sectionContainsText,
     getVisibleItemTexts,
@@ -50,6 +53,7 @@ const STATE_PATH = path.resolve(
     __dirname,
     '../../../test-workspace/.metaflow/state.json',
 );
+const SELECT_ALL_KEY = process.platform === 'darwin' ? Key.COMMAND : Key.CONTROL;
 
 function readLayersViewMode(): string | undefined {
     try {
@@ -61,6 +65,64 @@ function readLayersViewMode(): string | undefined {
             : undefined;
     } catch {
         return undefined;
+    }
+}
+
+interface CapabilitySearchHarness {
+    readonly section: ViewSection;
+    readonly view: WebviewView;
+    readonly input: WebElement;
+    readonly clearButton: WebElement;
+    readonly closeButton: WebElement;
+    readonly status: WebElement;
+}
+
+async function openCapabilitySearch(sideBar: SideBarView): Promise<CapabilitySearchHarness> {
+    await new Workbench().executeCommand('MetaFlow: Search Capabilities');
+
+    let searchSection: ViewSection | undefined;
+    await waitFor(async () => {
+        try {
+            searchSection = await getSection(sideBar, 'Search Capabilities');
+            return true;
+        } catch {
+            return false;
+        }
+    }, WAIT_TIMEOUT);
+
+    await expandSection(searchSection!);
+    const view = new WebviewView(searchSection!);
+    await view.switchToFrame(INTERACTION_TIMEOUT);
+
+    return {
+        section: searchSection!,
+        view,
+        input: await view.findWebElement(By.id('capability-search-input')),
+        clearButton: await view.findWebElement(By.id('clear-button')),
+        closeButton: await view.findWebElement(By.id('close-button')),
+        status: await view.findWebElement(By.id('capability-search-status')),
+    };
+}
+
+async function enterCapabilityQuery(
+    search: CapabilitySearchHarness,
+    query: string,
+    expectedStatus: string,
+): Promise<void> {
+    await search.input.sendKeys(Key.chord(SELECT_ALL_KEY, 'a'), query);
+    await waitFor(
+        async () => (await search.status.getText()).includes(expectedStatus),
+        WAIT_TIMEOUT,
+        100,
+    );
+}
+
+async function capabilitySearchIsClosed(sideBar: SideBarView): Promise<boolean> {
+    try {
+        await getSection(sideBar, 'Search Capabilities');
+        return false;
+    } catch {
+        return true;
     }
 }
 
@@ -92,7 +154,9 @@ suite('Tree Filter Result Verification', function () {
     });
 
     afterEach(async function () {
+        await VSBrowser.instance.driver.switchTo().defaultContent();
         await dismissActiveInput();
+        await new Workbench().executeCommand('MetaFlow: Close Capabilities Search');
         fs.writeFileSync(CONFIG_PATH, originalConfig, 'utf-8');
         if (originalState === undefined) {
             try {
@@ -107,129 +171,109 @@ suite('Tree Filter Result Verification', function () {
         await dismissAllNotifications(new Workbench());
     });
 
-    // ── Capabilities tree filter ─────────────────────────────────────────────
+    // ── Capabilities search ──────────────────────────────────────────────────
 
-    test('Filter Capabilities for "sdlc" shows only sdlc-related items', async function () {
-        this.timeout(WAIT_TIMEOUT + 15_000);
+    test('Search Capabilities preserves hierarchy and webview state for "sdlc"', async function () {
+        this.timeout(WAIT_TIMEOUT * 2 + 15_000);
 
         const capSection = await getSection(sideBar, 'Capabilities');
         await expandSection(capSection);
-
-        // Confirm both capabilities visible before filtering
+        await expandAllItems(capSection);
         assert.ok(
             await sectionContainsText(capSection, 'sdlc'),
-            'Precondition: sdlc capability should be visible before filtering',
+            'Precondition: sdlc capability should be visible before searching',
         );
 
-        const workbench = new Workbench();
-        await workbench.executeCommand('MetaFlow: Filter Capabilities');
+        const search = await openCapabilitySearch(sideBar);
+        await enterCapabilityQuery(search, 'sdlc', '1 match');
+        await search.view.switchBack();
 
-        let input: InputBox | undefined;
-        try {
-            input = await InputBox.create(INTERACTION_TIMEOUT);
-        } catch {
-            // Filter widget not captured as InputBox — skip result check
-            return;
-        }
-
-        assert.ok(input, 'No input box appeared after Filter Capabilities command');
-        await input.setText('sdlc');
-        await sleep(800);
-
-        // The tree filter runs in real-time — sdlc items should now be the only visible ones
-        const textsFiltered = await getVisibleItemTexts(capSection);
-        const hasAnyItem = textsFiltered.length > 0;
-
-        // Soft assertion: if the filter narrowed to items, they should contain "sdlc"
-        if (hasAnyItem) {
-            const allMatchSdlc = textsFiltered.every(
-                t => t.toLowerCase().includes('sdlc') || t.toLowerCase().includes('standards'),
-            );
-            // Not all VS Code versions hide non-matching items — record the observation
-            if (!allMatchSdlc) {
-                // Filter may be highlighting rather than hiding; still verify sdlc is present
-            }
-            assert.ok(
-                textsFiltered.some(t => t.toLowerCase().includes('sdlc') || t.toLowerCase().includes('standards')),
-                `Expected at least one sdlc item to remain visible after filtering for "sdlc". Visible: ${textsFiltered.join(', ')}`,
-            );
-        }
-
-        await input.cancel();
-        await sleep(600);
-    });
-
-    test('Filter Capabilities for "core" shows only core-related items', async function () {
-        this.timeout(WAIT_TIMEOUT + 15_000);
-
-        const capSection = await getSection(sideBar, 'Capabilities');
-        await expandSection(capSection);
-
-        const workbench = new Workbench();
-        await workbench.executeCommand('MetaFlow: Filter Capabilities');
-
-        let input: InputBox | undefined;
-        try {
-            input = await InputBox.create(INTERACTION_TIMEOUT);
-        } catch {
-            return;
-        }
-
-        assert.ok(input, 'No input box appeared after Filter Capabilities command');
-        await input.setText('core');
-        await sleep(800);
+        await search.section.collapse();
+        await search.section.expand();
+        await search.view.switchToFrame(INTERACTION_TIMEOUT);
+        assert.strictEqual(
+            await search.input.getAttribute('value'),
+            'sdlc',
+            'collapsing and reopening the retained search view should preserve the query',
+        );
+        await search.view.switchBack();
 
         const textsFiltered = await getVisibleItemTexts(capSection);
-        if (textsFiltered.length > 0) {
-            assert.ok(
-                textsFiltered.some(t => t.toLowerCase().includes('core') || t.toLowerCase().includes('company')),
-                `Expected at least one core item visible after filtering for "core". Visible: ${textsFiltered.join(', ')}`,
-            );
-        }
-
-        await input.cancel();
-        await sleep(600);
-    });
-
-    test('Canceling Capabilities filter restores full item list', async function () {
-        this.timeout(WAIT_TIMEOUT + 15_000);
-
-        const capSection = await getSection(sideBar, 'Capabilities');
-        await expandSection(capSection);
-
-        const textsBeforeFilter = await getVisibleItemTexts(capSection);
-        const countBefore = textsBeforeFilter.length;
-
-        const workbench = new Workbench();
-        await workbench.executeCommand('MetaFlow: Filter Capabilities');
-
-        let input: InputBox | undefined;
-        try {
-            input = await InputBox.create(INTERACTION_TIMEOUT);
-        } catch {
-            return;
-        }
-
-        assert.ok(input, 'No input box appeared');
-        await input.setText('sdlc');
-        await sleep(800);
-
-        // Cancel clears the filter
-        await input.cancel();
-        await sleep(800);
-
-        await expandSection(capSection);
-        const textsAfterCancel = await getVisibleItemTexts(capSection);
-
-        // After cancel, count should recover — at minimum both capabilities should be visible
         assert.ok(
-            textsAfterCancel.length >= countBefore || textsAfterCancel.length >= 2,
-            `After canceling filter, expected at least ${countBefore} items. Got: ${textsAfterCancel.length}. Items: ${textsAfterCancel.join(', ')}`,
+            textsFiltered.some(
+                (text) =>
+                    text.toLowerCase().includes('sdlc') ||
+                    text.toLowerCase().includes('standards'),
+            ),
+            `Expected the matching capability and its hierarchy. Visible: ${textsFiltered.join(', ')}`,
+        );
+        assert.ok(
+            !textsFiltered.some((text) => text.toLowerCase().includes('company/core')),
+            `Unrelated capability branches should be filtered out. Visible: ${textsFiltered.join(', ')}`,
         );
     });
 
-    test('Canceling Capabilities filter restores the mode active before filtering', async function () {
-        this.timeout(WAIT_TIMEOUT * 3 + 20_000);
+    test('Clear Capabilities search restores the complete tree without closing input', async function () {
+        this.timeout(WAIT_TIMEOUT * 2 + 15_000);
+
+        const capSection = await getSection(sideBar, 'Capabilities');
+        await expandSection(capSection);
+        await expandAllItems(capSection);
+        const textsBeforeSearch = await getVisibleItemTexts(capSection);
+
+        const search = await openCapabilitySearch(sideBar);
+        await enterCapabilityQuery(search, 'sdlc', '1 match');
+        await search.clearButton.click();
+        await waitFor(
+            async () => (await search.status.getText()).includes('Type to filter capabilities'),
+            WAIT_TIMEOUT,
+            100,
+        );
+        assert.strictEqual(await search.input.getAttribute('value'), '');
+        await search.view.switchBack();
+
+        await expandAllItems(capSection);
+        const textsAfterClear = await getVisibleItemTexts(capSection);
+        assert.ok(
+            textsAfterClear.length >= textsBeforeSearch.length,
+            `Clearing search should restore the full tree. Before: ${textsBeforeSearch.length}; after: ${textsAfterClear.length}`,
+        );
+        assert.ok(
+            !(await capabilitySearchIsClosed(sideBar)),
+            'Clear should keep the compact search control open',
+        );
+    });
+
+    test('Enter in Capabilities search focuses and selects the first matching capability', async function () {
+        this.timeout(WAIT_TIMEOUT * 2 + 15_000);
+
+        const capSection = await getSection(sideBar, 'Capabilities');
+        await expandSection(capSection);
+        const search = await openCapabilitySearch(sideBar);
+        await enterCapabilityQuery(search, 'sdlc', '1 match');
+        await search.input.sendKeys(Key.ENTER);
+        await search.view.switchBack();
+
+        let selectedText = '';
+        await waitFor(async () => {
+            for (const item of await capSection.getVisibleItems()) {
+                if ((await item.getAttribute('aria-selected')) === 'true') {
+                    selectedText = await item.getText();
+                    return /sdlc|standards/i.test(selectedText);
+                }
+            }
+            return false;
+        }, WAIT_TIMEOUT, 100);
+
+        assert.match(
+            selectedText,
+            /sdlc|standards/i,
+            'Enter should move focus from the input to the matching capability row',
+        );
+    });
+
+    test('Capabilities search preserves the active view mode and Escape closes it', async function () {
+        this.timeout(WAIT_TIMEOUT * 4 + 20_000);
 
         const workbench = new Workbench();
         for (const mode of ['tree', 'flat'] as const) {
@@ -240,47 +284,35 @@ suite('Tree Filter Result Verification', function () {
             );
             await waitFor(async () => readLayersViewMode() === mode, WAIT_TIMEOUT);
 
-            await workbench.executeCommand('MetaFlow: Filter Capabilities');
-            let input: InputBox | undefined;
-            try {
-                input = await InputBox.create(INTERACTION_TIMEOUT);
-            } catch {
-                return;
-            }
-
-            assert.ok(input, 'No input box appeared after Filter Capabilities command');
-            await waitFor(async () => readLayersViewMode() === 'flat', WAIT_TIMEOUT);
-            await input.cancel();
-            await waitFor(async () => readLayersViewMode() === mode, WAIT_TIMEOUT);
-            await sleep(600);
+            const search = await openCapabilitySearch(sideBar);
+            await enterCapabilityQuery(search, 'sdlc', '1 match');
+            assert.strictEqual(
+                readLayersViewMode(),
+                mode,
+                'search must not rewrite the persisted Capabilities view mode',
+            );
+            await search.input.sendKeys(Key.ESCAPE);
+            await search.view.switchBack();
+            await waitFor(() => capabilitySearchIsClosed(sideBar), WAIT_TIMEOUT);
+            assert.strictEqual(readLayersViewMode(), mode);
         }
     });
 
-    test('Filtering with a non-matching term leaves section accessible', async function () {
-        this.timeout(WAIT_TIMEOUT + 15_000);
+    test('A non-matching capability query reports an empty state and remains recoverable', async function () {
+        this.timeout(WAIT_TIMEOUT * 2 + 15_000);
 
-        const capSection = await getSection(sideBar, 'Capabilities');
-        await expandSection(capSection);
+        const search = await openCapabilitySearch(sideBar);
+        await enterCapabilityQuery(
+            search,
+            'zzz_no_match_zzz',
+            'No capabilities match this search',
+        );
+        await search.closeButton.click();
+        await search.view.switchBack();
+        await waitFor(() => capabilitySearchIsClosed(sideBar), WAIT_TIMEOUT);
 
-        const workbench = new Workbench();
-        await workbench.executeCommand('MetaFlow: Filter Capabilities');
-
-        let input: InputBox | undefined;
-        try {
-            input = await InputBox.create(INTERACTION_TIMEOUT);
-        } catch {
-            return;
-        }
-
-        assert.ok(input, 'No input box appeared');
-        await input.setText('zzz_no_match_zzz');
-        await sleep(800);
-        await input.cancel();
-        await sleep(800);
-
-        // Section must still be accessible after filtering with no matches
         const section = await getSection(sideBar, 'Capabilities');
-        assert.ok(section, 'Capabilities section missing after non-matching filter');
+        assert.ok(section, 'Capabilities section missing after closing an empty search');
     });
 
     // ── Effective Files tree filter ──────────────────────────────────────────
@@ -381,35 +413,22 @@ suite('Tree Filter Result Verification', function () {
         assert.ok(filesSection, 'Effective Files section missing after typing in filter');
     });
 
-    // ── Filter does not affect config ────────────────────────────────────────
+    // ── Search does not affect config ────────────────────────────────────────
 
-    test('Filtering capabilities does not modify config.jsonc', async function () {
+    test('Searching capabilities does not modify config.jsonc', async function () {
         this.timeout(WAIT_TIMEOUT + 15_000);
 
         const configBefore = fs.readFileSync(CONFIG_PATH, 'utf-8');
-
-        const workbench = new Workbench();
-        await workbench.executeCommand('MetaFlow: Filter Capabilities');
-
-        let input: InputBox | undefined;
-        try {
-            input = await InputBox.create(INTERACTION_TIMEOUT);
-        } catch {
-            return;
-        }
-
-        if (!input) { return; }
-
-        await input.setText('sdlc');
-        await sleep(500);
-        await input.cancel();
-        await sleep(500);
+        const search = await openCapabilitySearch(sideBar);
+        await enterCapabilityQuery(search, 'sdlc', '1 match');
+        await search.view.switchBack();
+        await new Workbench().executeCommand('MetaFlow: Close Capabilities Search');
 
         const configAfter = fs.readFileSync(CONFIG_PATH, 'utf-8');
         assert.strictEqual(
             configAfter,
             configBefore,
-            'config.jsonc should not be modified by the filter command',
+            'config.jsonc should not be modified by capability search',
         );
     });
 });

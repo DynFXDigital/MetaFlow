@@ -7,6 +7,16 @@ type ExtensionPackageJson = {
     activationEvents?: string[];
     scripts?: Record<string, string>;
     contributes?: {
+        views?: Record<
+            string,
+            Array<{
+                id: string;
+                name?: string;
+                type?: string;
+                when?: string;
+                visibility?: string;
+            }>
+        >;
         commands?: Array<{
             command: string;
             title?: string;
@@ -356,7 +366,7 @@ suite('Extension Packaging Regression Guards', () => {
         assert.ok(titleEntry, 'Expected Create CAPABILITY.md in the Capabilities view title menu');
         assert.strictEqual(
             titleEntry?.when,
-            'view == metaflow-layers && metaflow.layersViewMode == flat',
+            'view == metaflow-layers && metaflow.layersViewMode == flat && !metaflow.layersSearchOpen',
         );
 
         const contextMenuEntries = packageJson.contributes?.menus?.['view/item/context'] ?? [];
@@ -431,7 +441,7 @@ suite('Extension Packaging Regression Guards', () => {
         );
     });
 
-    test('Capabilities and Effective Files contribute native filter commands and focused keybindings', () => {
+    test('Capabilities contributes model-backed search while Effective Files keeps native filtering', () => {
         const packageJsonPath = path.join(EXTENSION_ROOT, 'package.json');
         const packageJson = JSON.parse(
             fs.readFileSync(packageJsonPath, 'utf-8'),
@@ -449,21 +459,38 @@ suite('Extension Packaging Regression Guards', () => {
         );
 
         assert.ok(layersFilterCommand, 'Expected metaflow.openLayersFilter command contribution');
+        assert.strictEqual(layersFilterCommand?.title, 'MetaFlow: Search Capabilities');
         assert.strictEqual(layersFilterCommand?.icon, '$(search)');
         assert.ok(
             clearLayersFilterCommand,
             'Expected metaflow.clearLayersFilter command contribution',
         );
-        assert.strictEqual(clearLayersFilterCommand?.icon, '$(clear-all)');
+        assert.strictEqual(clearLayersFilterCommand?.icon, '$(close)');
         assert.ok(filesFilterCommand, 'Expected metaflow.openFilesFilter command contribution');
         assert.strictEqual(filesFilterCommand?.icon, '$(search)');
+        assert.ok(
+            !JSON.stringify(packageJson).includes('metaflow.layersNativeFilterActive'),
+            'Capabilities search should not depend on the retired native-filter context key',
+        );
+
+        const metaFlowViews = packageJson.contributes?.views?.['metaflow-container'] ?? [];
+        assert.ok(
+            metaFlowViews.some(
+                (entry) =>
+                    entry.id === 'metaflow-capability-search' &&
+                    entry.type === 'webview' &&
+                    entry.when === 'metaflow.layersSearchOpen' &&
+                    entry.visibility === 'collapsed',
+            ),
+            'Expected a context-controlled compact capability search WebviewView',
+        );
 
         const titleMenuEntries = packageJson.contributes?.menus?.['view/title'] ?? [];
         assert.ok(
             titleMenuEntries.some(
                 (entry) =>
                     entry.command === 'metaflow.openLayersFilter' &&
-                    entry.when === 'view == metaflow-layers && !metaflow.layersNativeFilterActive',
+                    entry.when === 'view == metaflow-layers && !metaflow.layersSearchOpen',
             ),
             'Expected filter action in the Capabilities view title menu',
         );
@@ -471,10 +498,23 @@ suite('Extension Packaging Regression Guards', () => {
             titleMenuEntries.some(
                 (entry) =>
                     entry.command === 'metaflow.clearLayersFilter' &&
-                    entry.when === 'view == metaflow-layers && metaflow.layersNativeFilterActive',
+                    entry.when ===
+                        '(view == metaflow-layers || view == metaflow-capability-search) && metaflow.layersSearchOpen',
             ),
             'Expected clear action in the active Capabilities filter title menu',
         );
+
+        const itemMenuEntries = packageJson.contributes?.menus?.['view/item/context'] ?? [];
+        for (const command of ['metaflow.selectAllLayers', 'metaflow.deselectAllLayers']) {
+            assert.ok(
+                itemMenuEntries.some(
+                    (entry) =>
+                        entry.command === command &&
+                        entry.when?.includes('!metaflow.layersSearchOpen'),
+                ),
+                `Expected ${command} to be hidden while capability search is open`,
+            );
+        }
         assert.ok(
             titleMenuEntries.some(
                 (entry) =>
@@ -501,7 +541,7 @@ suite('Extension Packaging Regression Guards', () => {
                     entry.command === 'metaflow.clearLayersFilter' &&
                     entry.key === 'escape' &&
                     entry.when ===
-                        "focusedView == 'metaflow-layers' && metaflow.layersNativeFilterActive && treeFindOpen",
+                        "metaflow.layersSearchOpen && (focusedView == 'metaflow-layers' || focusedView == 'metaflow-capability-search')",
             ),
             'Expected Escape binding to restore the Capabilities view after filtering',
         );

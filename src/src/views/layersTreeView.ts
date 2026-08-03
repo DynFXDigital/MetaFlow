@@ -111,7 +111,7 @@ function normalizeRelativePath(value: string): string {
 }
 
 function normalizeSearchQuery(value: string | undefined): string | undefined {
-    const normalized = value?.trim().toLowerCase();
+    const normalized = value?.trim().toLowerCase().split(/\s+/).join(' ');
     return normalized ? normalized : undefined;
 }
 
@@ -391,6 +391,24 @@ interface BranchToggleSummary {
     status: BranchToggleStatus;
 }
 
+interface LayerHierarchyChild {
+    path: string;
+    label: string;
+}
+
+interface LayerHierarchyIndex {
+    entriesByRepoKey: Map<string, LayerEntry[]>;
+    entryByPathKey: Map<string, LayerEntry>;
+    childrenByParentKey: Map<string, Map<string, LayerHierarchyChild>>;
+    branchToggleSummaryByPathKey: Map<string, BranchToggleSummary>;
+}
+
+interface LayerTreeSnapshot {
+    entries: LayerEntry[];
+    projectedConfig: ExtensionState['config'];
+    hierarchy: LayerHierarchyIndex;
+}
+
 function summarizeBranchToggle(entries: LayerEntry[]): BranchToggleSummary | undefined {
     if (entries.length === 0) {
         return undefined;
@@ -513,6 +531,7 @@ class LayerItem extends vscode.TreeItem {
     readonly repoId?: string;
     readonly pathKey?: string;
     readonly layerPath?: string;
+    readonly capabilitySearchText?: string;
 
     constructor(
         label: string,
@@ -557,6 +576,14 @@ class LayerItem extends vscode.TreeItem {
         this.repoId = options?.repoId;
         this.pathKey = options?.path;
         this.layerPath = options?.layerPath;
+        this.capabilitySearchText = [
+            options?.capabilityName,
+            options?.capabilityId,
+            options?.capabilityDescription,
+            options?.capabilityLicense,
+        ]
+            .filter((value): value is string => typeof value === 'string')
+            .join(' ');
 
         if (typeof layerIndex === 'number') {
             this.contextValue = 'layer';
@@ -860,6 +887,34 @@ type LayerTreeItem =
     | ArtifactBrowseFileItem
     | LoadingLayerItem;
 
+type SearchableLayerTreeItem = LayerRepoItem | LayerItem;
+
+interface LayerSearchIndexNode {
+    key: string;
+    item: SearchableLayerTreeItem;
+    parentKey?: string;
+    childKeys: string[];
+    depth: number;
+    searchableText: string;
+    isCapability: boolean;
+    originalCheckboxState: vscode.TreeItem['checkboxState'];
+    originalAccessibilityInformation: vscode.AccessibilityInformation | undefined;
+}
+
+interface LayerSearchIndex {
+    rootKeys: string[];
+    nodesByKey: Map<string, LayerSearchIndexNode>;
+    keyByItem: WeakMap<SearchableLayerTreeItem, string>;
+}
+
+interface LayerSearchProjection {
+    rootKeys: string[];
+    childKeysByParent: Map<string, string[]>;
+    directMatchKeys: Set<string>;
+    matchCount: number;
+    firstMatchKey?: string;
+}
+
 export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTreeItem> {
     private _onDidChangeTreeData = new vscode.EventEmitter<LayerTreeItem | undefined>();
     readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
@@ -871,7 +926,9 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
     private readonly pendingBranchCheckboxStates = new Map<string, PendingCheckboxValue>();
     private pendingCheckboxSequence = 0;
     private searchQuery: string | undefined;
-    private searchVersion = 0;
+    private searchSessionSequence = 0;
+    private searchIndex: LayerSearchIndex | undefined;
+    private searchProjection: LayerSearchProjection | undefined;
 
     constructor(
         private state: ExtensionState,
@@ -881,12 +938,16 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
     ) {
         state.onDidChange.event(() => {
             this.directoryManifestByPath.clear();
+            this.invalidateSearchIndex();
+            this.rebuildSearchProjection();
             this._onDidChangeTreeData.fire(undefined);
         });
     }
 
     refresh(): void {
         this.directoryManifestByPath.clear();
+        this.invalidateSearchIndex();
+        this.rebuildSearchProjection();
         this._onDidChangeTreeData.fire(undefined);
     }
 
@@ -909,6 +970,8 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                 pending,
             );
         }
+
+        this.invalidateSearchIndex();
 
         // Do not force a tree rebuild for every click. VS Code already updates the
         // clicked checkbox optimistically; the pending map is here so later refreshes
@@ -946,6 +1009,8 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                 this.pendingBranchCheckboxStates.delete(key);
             }
         }
+        this.invalidateSearchIndex();
+        this.rebuildSearchProjection();
         this._onDidChangeTreeData.fire(undefined);
     }
 
@@ -955,13 +1020,53 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
             return;
         }
 
+        const searchWasActive = this.searchQuery !== undefined;
         this.searchQuery = normalized;
-        this.searchVersion += 1;
+        if (!normalized) {
+            this.searchIndex = undefined;
+            this.searchProjection = undefined;
+        } else {
+            if (!searchWasActive) {
+                this.searchSessionSequence += 1;
+                this.invalidateSearchIndex();
+            }
+            this.rebuildSearchProjection();
+        }
         this._onDidChangeTreeData.fire(undefined);
     }
 
     getSearchQuery(): string | undefined {
         return this.searchQuery;
+    }
+
+    getSearchMatchCount(): number {
+        if (!this.searchQuery) {
+            return 0;
+        }
+
+        if (this.modeResolver() === 'tree') {
+            return this.ensureSearchProjection()?.matchCount ?? 0;
+        }
+
+        return this.getSearchFilteredChildren().filter(
+            (item) => item instanceof LayerItem && typeof item.layerIndex === 'number',
+        ).length;
+    }
+
+    getFirstSearchResult(): LayerTreeItem | undefined {
+        if (!this.searchQuery) {
+            return undefined;
+        }
+
+        if (this.modeResolver() === 'tree') {
+            const projection = this.ensureSearchProjection();
+            const firstMatchKey = projection?.firstMatchKey;
+            return firstMatchKey ? this.searchIndex?.nodesByKey.get(firstMatchKey)?.item : undefined;
+        }
+
+        return this.getSearchFilteredChildren().find(
+            (item) => item instanceof LayerItem && typeof item.layerIndex === 'number',
+        );
     }
 
     getTreeItem(element: LayerTreeItem): vscode.TreeItem {
@@ -993,6 +1098,7 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                 element.pathKey,
                 element.layerPath,
                 element.description,
+                element.capabilitySearchText,
             ]
                 .filter((value): value is string => typeof value === 'string')
                 .join(' ')
@@ -1023,106 +1129,244 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
         return String(element.label ?? '').toLowerCase();
     }
 
-    private matchesSearch(element: LayerTreeItem): boolean {
+    private matchesSearchText(searchableText: string): boolean {
         if (!this.searchQuery) {
             return true;
         }
 
-        return this.getSearchableText(element).includes(this.searchQuery);
+        return this.searchQuery
+            .split(' ')
+            .every((token) => searchableText.includes(token));
     }
 
-    private shouldIncludeDirectSearchMatch(element: LayerTreeItem): boolean {
-        if (!(element instanceof LayerItem) || typeof element.layerIndex !== 'number') {
+    private matchesSearch(element: LayerTreeItem): boolean {
+        return this.matchesSearchText(this.getSearchableText(element));
+    }
+
+    private invalidateSearchIndex(): void {
+        this.searchIndex = undefined;
+        this.searchProjection = undefined;
+    }
+
+    private buildTreeSearchIndex(): LayerSearchIndex {
+        const snapshot = this.buildLayerTreeSnapshot();
+        const index: LayerSearchIndex = {
+            rootKeys: [],
+            nodesByKey: new Map(),
+            keyByItem: new WeakMap(),
+        };
+        let fallbackKeySequence = 0;
+
+        const visit = (
+            parent: SearchableLayerTreeItem | undefined,
+            parentKey: string | undefined,
+            depth: number,
+            structuralContextText: string,
+        ): void => {
+            for (const child of this.getChildrenCore(parent, snapshot)) {
+                if (!(child instanceof LayerRepoItem) && !(child instanceof LayerItem)) {
+                    continue;
+                }
+
+                const isCapability =
+                    child instanceof LayerItem && typeof child.layerIndex === 'number';
+                const baseKey =
+                    typeof child.id === 'string' && child.id.length > 0
+                        ? child.id
+                        : `generated:${fallbackKeySequence++}`;
+                let key = baseKey;
+                while (index.nodesByKey.has(key)) {
+                    key = `${baseKey}:${fallbackKeySequence++}`;
+                }
+
+                const ownSearchableText = this.getSearchableText(child);
+                const searchableText = `${structuralContextText} ${ownSearchableText}`
+                    .trim()
+                    .toLowerCase();
+                const node: LayerSearchIndexNode = {
+                    key,
+                    item: child,
+                    parentKey,
+                    childKeys: [],
+                    depth,
+                    searchableText,
+                    isCapability,
+                    originalCheckboxState: child.checkboxState,
+                    originalAccessibilityInformation: child.accessibilityInformation,
+                };
+
+                child.id = `${key}|search:${this.searchSessionSequence}`;
+                index.nodesByKey.set(key, node);
+                index.keyByItem.set(child, key);
+                if (parentKey) {
+                    index.nodesByKey.get(parentKey)?.childKeys.push(key);
+                } else {
+                    index.rootKeys.push(key);
+                }
+
+                const childRepoKey = child.repoId?.trim() || 'primary';
+                const childPath = child instanceof LayerItem ? child.pathKey : undefined;
+                const isBuiltInRootLayer =
+                    isCapability &&
+                    child.repoId === BUILT_IN_CAPABILITY_REPO_ID &&
+                    child.layerPath === BUILT_IN_CAPABILITY_LAYER_PATH;
+                const hasStructuralChildren =
+                    child instanceof LayerRepoItem ||
+                    (child instanceof LayerItem &&
+                        childPath !== '(root)' &&
+                        !isBuiltInRootLayer &&
+                        (snapshot.hierarchy.childrenByParentKey.get(
+                            buildLayerEntryPathKey(childRepoKey, childPath || ''),
+                        )?.size ?? 0) > 0);
+
+                if (hasStructuralChildren) {
+                    // Folder and repository metadata is useful context for descendant
+                    // matches. A capability ancestor's name/description is not inherited,
+                    // otherwise matching a parent capability would also match every child.
+                    const descendantContextText = isCapability
+                        ? structuralContextText
+                        : searchableText;
+                    visit(child, key, depth + 1, descendantContextText);
+                }
+            }
+        };
+
+        visit(undefined, undefined, 0, '');
+        return index;
+    }
+
+    private shouldExpandSearchNode(
+        node: LayerSearchIndexNode,
+        matchCount: number,
+        projectedNodeCount: number,
+    ): boolean {
+        if (matchCount <= 50 && projectedNodeCount <= 250) {
             return true;
         }
 
-        const availability = this.getLayerAvailability(element.layerIndex, element.repoId);
-        return availability?.repoEnabled !== false && availability?.layerEnabled !== false;
+        if (matchCount <= 200 && projectedNodeCount <= 1_000) {
+            return node.depth <= 1;
+        }
+
+        return node.depth === 0;
     }
 
-    private applySearchPresentation<T extends LayerTreeItem>(element: T): T {
-        if (element.collapsibleState !== vscode.TreeItemCollapsibleState.None) {
-            element.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
+    private buildTreeSearchProjection(index: LayerSearchIndex): LayerSearchProjection {
+        const directMatchKeys = new Set<string>();
+        for (const [key, node] of index.nodesByKey) {
+            if (node.isCapability && this.matchesSearchText(node.searchableText)) {
+                directMatchKeys.add(key);
+            }
         }
 
-        if (typeof element.id === 'string' && element.id.length > 0) {
-            element.id = `${element.id}|search:${this.searchVersion}`;
+        const visibleKeys = new Set<string>();
+        for (const matchKey of directMatchKeys) {
+            let currentKey: string | undefined = matchKey;
+            while (currentKey && !visibleKeys.has(currentKey)) {
+                visibleKeys.add(currentKey);
+                currentKey = index.nodesByKey.get(currentKey)?.parentKey;
+            }
         }
 
-        return element;
-    }
-
-    private canSearchDescendInto(element: LayerTreeItem): boolean {
-        if (element.collapsibleState === vscode.TreeItemCollapsibleState.None) {
-            return false;
-        }
-
-        if (this.modeResolver() !== 'tree') {
-            return true;
-        }
-
-        if (!(element instanceof LayerItem) || typeof element.layerIndex !== 'number') {
-            return true;
-        }
-
-        return this.getChildrenCore(element).some(
-            (child) => !(child instanceof ArtifactTypeLayerItem),
-        );
-    }
-
-    private getFlatTreeSearchMatches(element?: LayerTreeItem): LayerTreeItem[] {
-        const matches: LayerTreeItem[] = [];
-        for (const child of this.getChildrenCore(element)) {
-            if (child instanceof ArtifactTypeLayerItem) {
+        const childKeysByParent = new Map<string, string[]>();
+        for (const [key, node] of index.nodesByKey) {
+            if (!visibleKeys.has(key)) {
                 continue;
             }
 
-            const canDescend = this.canSearchDescendInto(child);
-            const isCapability = child instanceof LayerItem && typeof child.layerIndex === 'number';
-            if (
-                isCapability &&
-                this.shouldIncludeDirectSearchMatch(child) &&
-                this.matchesSearch(child)
-            ) {
-                child.collapsibleState = vscode.TreeItemCollapsibleState.None;
-                if (typeof child.id === 'string' && child.id.length > 0) {
-                    child.id = `${child.id}|search:${this.searchVersion}`;
-                }
-                matches.push(child);
-            }
+            childKeysByParent.set(
+                key,
+                node.childKeys.filter((childKey) => visibleKeys.has(childKey)),
+            );
+        }
 
-            if (canDescend) {
-                matches.push(...this.getFlatTreeSearchMatches(child));
+        const matchCount = directMatchKeys.size;
+        const projectedNodeCount = visibleKeys.size;
+        for (const key of visibleKeys) {
+            const node = index.nodesByKey.get(key)!;
+            const projectedChildren = childKeysByParent.get(key) ?? [];
+            node.item.collapsibleState =
+                projectedChildren.length === 0
+                    ? vscode.TreeItemCollapsibleState.None
+                    : this.shouldExpandSearchNode(node, matchCount, projectedNodeCount)
+                      ? vscode.TreeItemCollapsibleState.Expanded
+                      : vscode.TreeItemCollapsibleState.Collapsed;
+
+            if (node.isCapability && directMatchKeys.has(key)) {
+                node.item.checkboxState = node.originalCheckboxState;
+                node.item.accessibilityInformation = node.originalAccessibilityInformation;
+            } else {
+                // Structural rows represent only part of their underlying branch while
+                // filtered. Removing their checkbox prevents hidden bulk mutations.
+                node.item.checkboxState = undefined;
+                node.item.accessibilityInformation = undefined;
             }
         }
 
-        return matches;
+        return {
+            rootKeys: index.rootKeys.filter((key) => visibleKeys.has(key)),
+            childKeysByParent,
+            directMatchKeys,
+            matchCount,
+            firstMatchKey: directMatchKeys.values().next().value,
+        };
+    }
+
+    private rebuildSearchProjection(): void {
+        this.searchProjection = undefined;
+        if (!this.searchQuery || this.modeResolver() !== 'tree') {
+            return;
+        }
+
+        this.searchIndex ??= this.buildTreeSearchIndex();
+        this.searchProjection = this.buildTreeSearchProjection(this.searchIndex);
+    }
+
+    private ensureSearchProjection(): LayerSearchProjection | undefined {
+        if (!this.searchQuery || this.modeResolver() !== 'tree') {
+            return undefined;
+        }
+
+        if (!this.searchProjection) {
+            this.rebuildSearchProjection();
+        }
+        return this.searchProjection;
+    }
+
+    private getTreeSearchChildren(element?: LayerTreeItem): LayerTreeItem[] {
+        const projection = this.ensureSearchProjection();
+        const index = this.searchIndex;
+        if (!projection || !index) {
+            return [];
+        }
+
+        let childKeys: string[];
+        if (!element) {
+            childKeys = projection.rootKeys;
+        } else if (element instanceof LayerRepoItem || element instanceof LayerItem) {
+            const elementKey = index.keyByItem.get(element);
+            childKeys = elementKey
+                ? (projection.childKeysByParent.get(elementKey) ?? [])
+                : [];
+        } else {
+            childKeys = [];
+        }
+
+        return this.trackChildren(
+            childKeys
+                .map((key) => index.nodesByKey.get(key)?.item)
+                .filter((item): item is SearchableLayerTreeItem => item !== undefined),
+            element,
+        );
     }
 
     private getSearchFilteredChildren(element?: LayerTreeItem): LayerTreeItem[] {
-        if (this.searchQuery && this.modeResolver() === 'tree') {
-            return element ? [] : this.trackChildren(this.getFlatTreeSearchMatches(), undefined);
-        }
-
         const children = this.getChildrenCore(element);
         if (!this.searchQuery) {
             return children;
         }
 
-        return children.filter((child) => {
-            const descendantMatches = this.canSearchDescendInto(child)
-                ? this.getSearchFilteredChildren(child)
-                : [];
-            const include =
-                (this.shouldIncludeDirectSearchMatch(child) && this.matchesSearch(child)) ||
-                descendantMatches.length > 0;
-
-            if (include && descendantMatches.length > 0) {
-                this.applySearchPresentation(child);
-            }
-
-            return include;
-        });
+        return children.filter((child) => this.matchesSearch(child));
     }
 
     private formatLayerLabel(layerPath: string, repoLabel?: string): string {
@@ -1586,7 +1830,10 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
     }
 
     private getLayerEntries(): LayerEntry[] {
-        const config = this.getProjectedConfig();
+        return this.getLayerEntriesFromConfig(this.getProjectedConfig());
+    }
+
+    private getLayerEntriesFromConfig(config: ExtensionState['config']): LayerEntry[] {
         if (!config) {
             return [];
         }
@@ -1700,6 +1947,126 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
         }
 
         return [];
+    }
+
+    private buildLayerHierarchyIndex(entries: LayerEntry[]): LayerHierarchyIndex {
+        const entriesByRepoKey = new Map<string, LayerEntry[]>();
+        const entryByPathKey = new Map<string, LayerEntry>();
+        const childrenByParentKey = new Map<
+            string,
+            Map<string, LayerHierarchyChild>
+        >();
+        const branchCountsByPathKey = new Map<
+            string,
+            { enabledCount: number; totalCount: number }
+        >();
+
+        const addChild = (
+            repoKey: string,
+            parentPath: string,
+            childPath: string,
+            label: string,
+        ): void => {
+            const parentKey = buildLayerEntryPathKey(repoKey, parentPath);
+            let children = childrenByParentKey.get(parentKey);
+            if (!children) {
+                children = new Map();
+                childrenByParentKey.set(parentKey, children);
+            }
+            if (!children.has(childPath)) {
+                children.set(childPath, { path: childPath, label });
+            }
+        };
+
+        for (const entry of entries) {
+            const repoKey = buildLayerEntryRepoKey(entry);
+            const repoEntries = entriesByRepoKey.get(repoKey) ?? [];
+            repoEntries.push(entry);
+            entriesByRepoKey.set(repoKey, repoEntries);
+
+            const entryPathKey = buildLayerEntryPathKey(repoKey, entry.normalizedPath);
+            if (!entryByPathKey.has(entryPathKey)) {
+                entryByPathKey.set(entryPathKey, entry);
+            }
+
+            const segments = entry.normalizedPath.split('/').filter(Boolean);
+            if (segments.length > 0) {
+                if (
+                    repoKey === BUILT_IN_CAPABILITY_REPO_ID &&
+                    segments[0] === 'capabilities' &&
+                    segments.length > 1
+                ) {
+                    addChild(repoKey, '', segments.slice(0, 2).join('/'), segments[1]);
+                    for (let index = 2; index < segments.length; index += 1) {
+                        addChild(
+                            repoKey,
+                            segments.slice(0, index).join('/'),
+                            segments.slice(0, index + 1).join('/'),
+                            segments[index],
+                        );
+                    }
+                } else {
+                    for (let index = 0; index < segments.length; index += 1) {
+                        addChild(
+                            repoKey,
+                            segments.slice(0, index).join('/'),
+                            segments.slice(0, index + 1).join('/'),
+                            segments[index],
+                        );
+                    }
+                }
+
+                for (let index = 1; index <= segments.length; index += 1) {
+                    const prefix = segments.slice(0, index).join('/');
+                    const key = buildLayerEntryPathKey(repoKey, prefix);
+                    const counts = branchCountsByPathKey.get(key) ?? {
+                        enabledCount: 0,
+                        totalCount: 0,
+                    };
+                    counts.totalCount += 1;
+                    if (entry.enabled) {
+                        counts.enabledCount += 1;
+                    }
+                    branchCountsByPathKey.set(key, counts);
+                }
+            }
+        }
+
+        const branchToggleSummaryByPathKey = new Map<string, BranchToggleSummary>();
+        for (const [key, counts] of branchCountsByPathKey) {
+            const status: BranchToggleStatus =
+                counts.enabledCount === counts.totalCount
+                    ? 'all-enabled'
+                    : counts.enabledCount === 0
+                      ? 'all-disabled'
+                      : 'partially-enabled';
+            branchToggleSummaryByPathKey.set(key, {
+                checkboxState:
+                    status === 'all-enabled'
+                        ? vscode.TreeItemCheckboxState.Checked
+                        : vscode.TreeItemCheckboxState.Unchecked,
+                enabledCount: counts.enabledCount,
+                totalCount: counts.totalCount,
+                status,
+            });
+        }
+
+        return {
+            entriesByRepoKey,
+            entryByPathKey,
+            childrenByParentKey,
+            branchToggleSummaryByPathKey,
+        };
+    }
+
+    private buildLayerTreeSnapshot(): LayerTreeSnapshot {
+        const projectedConfig = this.getProjectedConfig();
+        const entries = this.getLayerEntriesFromConfig(projectedConfig);
+        return {
+            entries,
+            projectedConfig,
+            hierarchy: this.buildLayerHierarchyIndex(entries),
+        };
     }
 
     private buildFlatModeDescendantKeySet(entries: LayerEntry[]): Set<string> {
@@ -1906,78 +2273,95 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
         prefix: string,
         repoId?: string,
         mode?: LayersViewMode,
+        hierarchy?: LayerHierarchyIndex,
     ): LayerItem[] {
-        const children = new Map<string, { path: string; label: string }>();
-        const rootEntry = entries.find((entry) => entry.normalizedPath === '');
+        const repoKey =
+            repoId?.trim() || (entries[0] ? buildLayerEntryRepoKey(entries[0]) : 'primary');
+        const parentPathKey = buildLayerEntryPathKey(repoKey, prefix);
+        const children = hierarchy?.childrenByParentKey.get(parentPathKey) ?? new Map();
+        const rootEntry =
+            hierarchy?.entryByPathKey.get(buildLayerEntryPathKey(repoKey, '')) ??
+            entries.find((entry) => entry.normalizedPath === '');
         const resolvedMode = mode ?? 'tree';
 
-        for (const entry of entries) {
-            if (entry.normalizedPath === '') {
-                continue;
-            }
-
-            if (prefix && !entry.normalizedPath.startsWith(prefix + '/')) {
-                continue;
-            }
-
-            const remainder = prefix
-                ? entry.normalizedPath.slice(prefix.length + 1)
-                : entry.normalizedPath;
-            let childPath: string | undefined;
-            let childLabel: string | undefined;
-
-            if (
-                !prefix &&
-                repoId === BUILT_IN_CAPABILITY_REPO_ID &&
-                remainder.startsWith('capabilities/')
-            ) {
-                const hiddenPrefixRemainder = remainder.slice('capabilities/'.length);
-                const [segment] = hiddenPrefixRemainder.split('/');
-                if (segment) {
-                    childPath = `capabilities/${segment}`;
-                    childLabel = segment;
+        if (!hierarchy) {
+            for (const entry of entries) {
+                if (entry.normalizedPath === '') {
+                    continue;
                 }
-            } else {
-                const [segment] = remainder.split('/');
-                if (segment) {
-                    childPath = prefix ? `${prefix}/${segment}` : segment;
-                    childLabel = segment;
+
+                if (prefix && !entry.normalizedPath.startsWith(prefix + '/')) {
+                    continue;
                 }
-            }
 
-            if (!childPath || !childLabel) {
-                continue;
-            }
+                const remainder = prefix
+                    ? entry.normalizedPath.slice(prefix.length + 1)
+                    : entry.normalizedPath;
+                let childPath: string | undefined;
+                let childLabel: string | undefined;
 
-            if (!children.has(childPath)) {
-                children.set(childPath, { path: childPath, label: childLabel });
+                if (
+                    !prefix &&
+                    repoId === BUILT_IN_CAPABILITY_REPO_ID &&
+                    remainder.startsWith('capabilities/')
+                ) {
+                    const hiddenPrefixRemainder = remainder.slice('capabilities/'.length);
+                    const [segment] = hiddenPrefixRemainder.split('/');
+                    if (segment) {
+                        childPath = `capabilities/${segment}`;
+                        childLabel = segment;
+                    }
+                } else {
+                    const [segment] = remainder.split('/');
+                    if (segment) {
+                        childPath = prefix ? `${prefix}/${segment}` : segment;
+                        childLabel = segment;
+                    }
+                }
+
+                if (!childPath || !childLabel) {
+                    continue;
+                }
+
+                if (!children.has(childPath)) {
+                    children.set(childPath, { path: childPath, label: childLabel });
+                }
             }
         }
 
         const folderAndLayerItems = Array.from(children.values())
             .map((node) => {
-                const matchingEntry = entries.find((entry) => entry.normalizedPath === node.path);
-                const hasChildren = entries.some((entry) =>
-                    entry.normalizedPath.startsWith(node.path + '/'),
-                );
+                const nodePathKey = buildLayerEntryPathKey(repoKey, node.path);
+                const matchingEntry =
+                    hierarchy?.entryByPathKey.get(nodePathKey) ??
+                    entries.find((entry) => entry.normalizedPath === node.path);
+                const hasChildren = hierarchy
+                    ? (hierarchy.childrenByParentKey.get(nodePathKey)?.size ?? 0) > 0
+                    : entries.some((entry) =>
+                          entry.normalizedPath.startsWith(node.path + '/'),
+                      );
                 const hasArtifactTypeChildren =
+                    !hierarchy &&
                     mode === 'tree' &&
                     typeof matchingEntry?.layerIndex === 'number' &&
                     this.getActiveTypesForLayer(matchingEntry.layerIndex).size > 0;
                 const itemRepoId = matchingEntry?.repoId ?? repoId;
                 const itemRepoLabel =
                     matchingEntry?.repoLabel ??
-                    entries.find(
-                        (entry) =>
-                            entry.repoId === itemRepoId &&
-                            (entry.normalizedPath === node.path ||
-                                entry.normalizedPath.startsWith(`${node.path}/`)),
-                    )?.repoLabel;
+                    (hierarchy
+                        ? hierarchy.entriesByRepoKey.get(repoKey)?.[0]?.repoLabel
+                        : entries.find(
+                              (entry) =>
+                                  entry.repoId === itemRepoId &&
+                                  (entry.normalizedPath === node.path ||
+                                      entry.normalizedPath.startsWith(`${node.path}/`)),
+                          )?.repoLabel);
                 const itemPath = node.path || '.';
                 const branchToggleSummary =
                     typeof matchingEntry?.layerIndex === 'number'
                         ? undefined
-                        : this.getBranchToggleSummary(entries, node.path, itemRepoId);
+                        : hierarchy?.branchToggleSummaryByPathKey.get(nodePathKey) ??
+                          this.getBranchToggleSummary(entries, node.path, itemRepoId);
                 const itemId = buildLayerTreeItemId(
                     typeof matchingEntry?.layerIndex === 'number' ? 'layer' : 'folder',
                     resolvedMode,
@@ -2062,7 +2446,9 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
 
         if (!prefix && rootEntry) {
             const rootLabel = entries[0]?.repoId ? 'root' : rootEntry.label;
-            const rootHasDescendantLayers = entries.some((entry) => entry.normalizedPath !== '');
+            const rootHasDescendantLayers = hierarchy
+                ? (hierarchy.childrenByParentKey.get(parentPathKey)?.size ?? 0) > 0
+                : entries.some((entry) => entry.normalizedPath !== '');
             const rootHasArtifactChildren =
                 mode === 'tree' &&
                 typeof rootEntry.layerIndex === 'number' &&
@@ -2266,13 +2652,16 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
             );
     }
 
-    private getChildrenCore(element?: LayerTreeItem): LayerTreeItem[] {
+    private getChildrenCore(
+        element?: LayerTreeItem,
+        snapshot?: LayerTreeSnapshot,
+    ): LayerTreeItem[] {
         if (this.state.isLoading && !this.state.config) {
             return element ? [] : [new LoadingLayerItem()];
         }
 
-        const entries = this.getLayerEntries();
-        const projectedConfig = this.getProjectedConfig();
+        const entries = snapshot?.entries ?? this.getLayerEntries();
+        const projectedConfig = snapshot?.projectedConfig ?? this.getProjectedConfig();
         if (entries.length === 0) {
             return [];
         }
@@ -2332,12 +2721,15 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
         }
 
         if (element instanceof LayerRepoItem) {
-            const repoEntries = entries.filter((entry) => entry.repoId === element.repoId);
+            const repoEntries =
+                snapshot?.hierarchy.entriesByRepoKey.get(element.repoId) ??
+                entries.filter((entry) => entry.repoId === element.repoId);
             const repoChildren = this.getTreeChildrenForPrefix(
                 repoEntries,
                 '',
                 element.repoId,
                 mode,
+                snapshot?.hierarchy,
             );
             return this.trackChildren(repoChildren, element);
         }
@@ -2345,9 +2737,12 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
         if (element instanceof LayerItem) {
             const isRootLayerNode = element.pathKey === '(root)';
             const parentPath = isRootLayerNode ? '' : element.pathKey || '';
-            const repoEntries = element.repoId
-                ? entries.filter((entry) => entry.repoId === element.repoId)
-                : entries.filter((entry) => entry.repoId === undefined);
+            const repoKey = element.repoId?.trim() || 'primary';
+            const repoEntries =
+                snapshot?.hierarchy.entriesByRepoKey.get(repoKey) ??
+                (element.repoId
+                    ? entries.filter((entry) => entry.repoId === element.repoId)
+                    : entries.filter((entry) => entry.repoId === undefined));
 
             // Branch nodes stay structural; leaf capability nodes expose artifact-type browse rows.
             const folderChildren = isRootLayerNode
@@ -2357,12 +2752,16 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                       parentPath,
                       element.repoId,
                       mode,
+                      snapshot?.hierarchy,
                   ).filter((child) => child.pathKey !== '(root)');
 
             if (typeof element.layerIndex === 'number' && mode === 'tree') {
                 const builtInRootLayer =
                     element.repoId === BUILT_IN_CAPABILITY_REPO_ID &&
                     element.layerPath === BUILT_IN_CAPABILITY_LAYER_PATH;
+                if (snapshot && folderChildren.length > 0 && !builtInRootLayer) {
+                    return this.trackChildren(folderChildren, element);
+                }
                 const artifactChildren = this.getArtifactTypeChildren(
                     element.layerIndex,
                     element.repoId,
@@ -2492,13 +2891,20 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
             );
         }
 
-        return this.trackChildren(this.getTreeChildrenForPrefix(entries, ''), undefined);
+        return this.trackChildren(
+            this.getTreeChildrenForPrefix(entries, '', undefined, mode, snapshot?.hierarchy),
+            undefined,
+        );
     }
 
     getChildren(element?: LayerTreeItem): LayerTreeItem[] {
-        return this.searchQuery
-            ? this.getSearchFilteredChildren(element)
-            : this.getChildrenCore(element);
+        if (!this.searchQuery) {
+            return this.getChildrenCore(element);
+        }
+
+        return this.modeResolver() === 'tree'
+            ? this.getTreeSearchChildren(element)
+            : this.getSearchFilteredChildren(element);
     }
 
     getExpandAllStrategy(): ExpandAllStrategy {

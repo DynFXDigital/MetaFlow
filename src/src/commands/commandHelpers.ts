@@ -173,7 +173,13 @@ function parseLayerTreeItemId(arg: unknown): {
         return {};
     }
 
-    const segments = id.split(':');
+    // Tree providers append a transient search-session suffix so filtered rows do
+    // not share expansion identity with their normal-tree counterparts. VS Code
+    // checkbox/context events can omit the item's custom fields, leaving this ID
+    // as the only source of capability identity. Strip only the terminal suffix
+    // before parsing so it can never become part of the configured layer path.
+    const stableId = id.replace(/\|search:\d+$/, '');
+    const segments = stableId.split(':');
     if (segments.length < 4) {
         return {};
     }

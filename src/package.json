@@ -283,13 +283,13 @@
       },
       {
         "command": "metaflow.openLayersFilter",
-        "title": "MetaFlow: Filter Capabilities",
+        "title": "MetaFlow: Search Capabilities",
         "icon": "$(search)"
       },
       {
         "command": "metaflow.clearLayersFilter",
-        "title": "MetaFlow: Clear Capabilities Filter",
-        "icon": "$(clear-all)"
+        "title": "MetaFlow: Close Capabilities Search",
+        "icon": "$(close)"
       },
       {
         "command": "metaflow.collapseAllFiles",
@@ -398,6 +398,14 @@
           "visibility": "collapsed"
         },
         {
+          "id": "metaflow-capability-search",
+          "name": "Search Capabilities",
+          "type": "webview",
+          "icon": "$(search)",
+          "when": "metaflow.layersSearchOpen",
+          "visibility": "collapsed"
+        },
+        {
           "id": "metaflow-layers",
           "name": "Capabilities",
           "icon": "$(layers)"
@@ -464,37 +472,37 @@
         },
         {
           "command": "metaflow.createCapabilityManifest",
-          "when": "view == metaflow-layers && metaflow.layersViewMode == flat",
+          "when": "view == metaflow-layers && metaflow.layersViewMode == flat && !metaflow.layersSearchOpen",
           "group": "navigation@1"
         },
         {
           "command": "metaflow.openLayersFilter",
-          "when": "view == metaflow-layers && !metaflow.layersNativeFilterActive",
+          "when": "view == metaflow-layers && !metaflow.layersSearchOpen",
           "group": "navigation@3"
         },
         {
           "command": "metaflow.clearLayersFilter",
-          "when": "view == metaflow-layers && metaflow.layersNativeFilterActive",
+          "when": "(view == metaflow-layers || view == metaflow-capability-search) && metaflow.layersSearchOpen",
           "group": "navigation@3"
         },
         {
           "command": "metaflow.showLayersFlatMode",
-          "when": "view == metaflow-layers && metaflow.layersViewMode == tree",
+          "when": "view == metaflow-layers && metaflow.layersViewMode == tree && !metaflow.layersSearchOpen",
           "group": "navigation@5"
         },
         {
           "command": "metaflow.showLayersTreeMode",
-          "when": "view == metaflow-layers && metaflow.layersViewMode == flat",
+          "when": "view == metaflow-layers && metaflow.layersViewMode == flat && !metaflow.layersSearchOpen",
           "group": "navigation@5"
         },
         {
           "command": "metaflow.collapseAllLayers",
-          "when": "view == metaflow-layers",
+          "when": "view == metaflow-layers && !metaflow.layersSearchOpen",
           "group": "navigation@4"
         },
         {
           "command": "metaflow.expandAllLayers",
-          "when": "view == metaflow-layers",
+          "when": "view == metaflow-layers && !metaflow.layersSearchOpen",
           "group": "navigation@5"
         },
         {
@@ -586,12 +594,12 @@
         },
         {
           "command": "metaflow.selectAllLayers",
-          "when": "view == metaflow-layers && (viewItem == layerRepo || viewItem == layerFolder || viewItem == layer)",
+          "when": "view == metaflow-layers && !metaflow.layersSearchOpen && (viewItem == layerRepo || viewItem == layerFolder || viewItem == layer)",
           "group": "navigation@3"
         },
         {
           "command": "metaflow.deselectAllLayers",
-          "when": "view == metaflow-layers && (viewItem == layerRepo || viewItem == layerFolder || viewItem == layer)",
+          "when": "view == metaflow-layers && !metaflow.layersSearchOpen && (viewItem == layerRepo || viewItem == layerFolder || viewItem == layer)",
           "group": "navigation@4"
         },
         {
@@ -880,7 +888,7 @@
       {
         "command": "metaflow.clearLayersFilter",
         "key": "escape",
-        "when": "focusedView == 'metaflow-layers' && metaflow.layersNativeFilterActive && treeFindOpen"
+        "when": "metaflow.layersSearchOpen && (focusedView == 'metaflow-layers' || focusedView == 'metaflow-capability-search')"
       },
       {
         "command": "metaflow.openFilesFilter",

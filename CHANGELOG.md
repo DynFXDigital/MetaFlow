@@ -12,7 +12,7 @@ This project is currently in `v0.x` preview. Expect iterative changes while publ
 - Guided capability authoring and plugin manifest maintenance, including commands to scaffold capability metadata, repair plugin manifests, and sweep a metadata repository for packaging issues.
 - Governance and diagnostics visibility for required capabilities, profile constraints, missing metadata sources, duplicate effective files, and plugin metadata problems, including a discoverable agent tool for reading the diagnostics snapshot.
 - Smoother metadata repository setup, including automatic migration for older preview configs and better support for local git-backed metadata repositories.
-- Richer tree exploration with folder branch toggles, browse-only artifact folders and files, native filtering, safer expand-all behavior, and direct opening of raw capability manifests.
+- Richer tree exploration with folder branch toggles, browse-only artifact folders and files, model-backed hierarchical capability search, native effective-file filtering, safer expand-all behavior, and direct opening of raw capability manifests.
 - Bundled GitHub Copilot metadata-authoring guidance in the built-in MetaFlow capability.
 
 ### Changed
@@ -28,7 +28,7 @@ This project is currently in `v0.x` preview. Expect iterative changes while publ
 
 ### Fixed
 
-- Tree search and filtering are more reliable in large capability and effective-file trees.
+- Capability search filters the complete model while preserving repository and folder context, and Effective Files native filtering is more reliable in large trees.
 - Plugin maintenance now avoids disturbing unrelated Copilot repository configuration, cleans up stale plugin roots during apply, and lets warning rows open the source file that needs attention.
 - Capability discovery and details refreshes are more stable for missing paths, CAPABILITY-only folders, built-in capability ordering, and toggle-driven updates.
 

@@ -167,6 +167,13 @@ suite('Command Helpers', () => {
             extractLayerPath({ id: 'tree:layer:primary:capabilities/devtools' }),
             'capabilities/devtools',
         );
+        assert.strictEqual(
+            extractLayerPath({
+                id: 'tree:layer:primary:capabilities/devtools|search:17',
+            }),
+            'capabilities/devtools',
+            'transient search identity must not leak into the configured layer path',
+        );
         assert.strictEqual(extractLayerPath({ id: 'tree:folder:primary:.' }), '.');
 
         assert.strictEqual(extractRepoId('primary'), 'primary');
@@ -175,6 +182,12 @@ suite('Command Helpers', () => {
         assert.strictEqual(extractRepoId({ repoId: 1 }), undefined);
         assert.strictEqual(
             extractRepoId({ id: 'tree:layer:secondary:capabilities/devtools' }),
+            'secondary',
+        );
+        assert.strictEqual(
+            extractRepoId({
+                id: 'tree:layer:secondary:capabilities/devtools|search:17',
+            }),
             'secondary',
         );
 
