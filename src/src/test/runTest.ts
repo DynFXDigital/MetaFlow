@@ -23,7 +23,10 @@ const UNEXPECTED_INTEGRATION_LOG_PATTERNS = Object.freeze([
     /spawn .*git(?:\.exe)? ENOENT/i,
 ]);
 
-const INTEGRATION_RUN_TIMEOUT_MS = 3 * 60 * 1000;
+// The current Extension Host suite can approach four minutes on slower Windows
+// runners. Preserve a finite watchdog while leaving enough headroom for the host
+// to report its clean exit and release file watchers before sandbox cleanup.
+export const INTEGRATION_RUN_TIMEOUT_MS = 5 * 60 * 1000;
 
 export interface RunTestDeps {
     runUnit: () => Promise<void>;

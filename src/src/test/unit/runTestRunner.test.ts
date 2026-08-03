@@ -6,6 +6,7 @@ import * as fs from 'fs';
 import {
     ensureIntegrationUserSettings,
     findUnexpectedIntegrationLogLines,
+    INTEGRATION_RUN_TIMEOUT_MS,
     main,
     runWithArgs,
     RunTestDeps,
@@ -166,6 +167,10 @@ function captureProcessWrites(): {
 }
 
 suite('Test Runner Entry', () => {
+    test('integration host timeout leaves bounded cleanup headroom', () => {
+        assert.strictEqual(INTEGRATION_RUN_TIMEOUT_MS, 5 * 60 * 1000);
+    });
+
     test('ensureIntegrationUserSettings creates integration-safe settings when missing', async () => {
         const tempDir = await mkdtemp(path.join(os.tmpdir(), 'metaflow-runTest-'));
 
