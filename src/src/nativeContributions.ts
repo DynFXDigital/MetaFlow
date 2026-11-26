@@ -83,12 +83,12 @@ export const METAFLOW_NATIVE_CONTRIBUTIONS: readonly NativeContributionDescripto
     {
         kind: 'Agent Skills',
         name: 'Metadata and reconciliation skills',
-        detail: 'Review, authoring, linked-metadata reconciliation, and platform guidance.',
+        detail: 'Review, authoring, linked-metadata reconciliation, Local-prompt migration, and platform guidance.',
     },
     {
         kind: 'Prompt files',
         name: 'Review and authoring prompts',
-        detail: 'Deprecated: prompt files run only in Local sessions. Use skills in Copilot sessions.',
+        detail: 'Deprecated: Local harness only. Keep existing prompts; use their documented skill equivalents in Copilot sessions.',
     },
     {
         kind: 'Instructions',

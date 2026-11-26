@@ -1,0 +1,13 @@
+{
+  "name": "metaflow",
+  "owner": {
+    "name": "DynFXDigital"
+  },
+  "plugins": [
+    {
+      "name": "metaflow-ai-metadata",
+      "source": "./src/assets/metaflow-ai-metadata",
+      "description": "MetaFlow capabilities for reviewing, authoring, and managing agent guidance."
+    }
+  ]
+}

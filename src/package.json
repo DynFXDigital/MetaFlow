@@ -157,6 +157,22 @@
       {
         "path": "./assets/metaflow-ai-metadata/.github/skills/metaflow-linked-metadata-reconciliation/SKILL.md",
         "when": "metaflow.builtIn.enabled && metaflow.builtIn.layers.metaflow"
+      },
+      {
+        "path": "./assets/metaflow-ai-metadata/.github/skills/metaflow-prompt-workflow-migration/SKILL.md",
+        "when": "metaflow.builtIn.enabled && metaflow.builtIn.layers.metaflow"
+      },
+      {
+        "path": "./assets/metaflow-ai-metadata/.github/skills/metaflow-metadata-authoring-refresh/SKILL.md",
+        "when": "metaflow.builtIn.enabled && metaflow.builtIn.layers.githubCopilotMetadataAuthoring"
+      },
+      {
+        "path": "./assets/metaflow-ai-metadata/.github/skills/metaflow-repository-manifest/SKILL.md",
+        "when": "metaflow.builtIn.enabled && metaflow.builtIn.layers.metaflow"
+      },
+      {
+        "path": "./assets/metaflow-ai-metadata/.github/skills/metaflow-agents-guide/SKILL.md",
+        "when": "metaflow.builtIn.enabled && metaflow.builtIn.layers.githubCopilotMetadataAuthoring"
       }
     ],
     "commands": [

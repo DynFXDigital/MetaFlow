@@ -4,6 +4,7 @@ import { registerApplyCommand } from './commands/apply';
 import { registerAgentPluginsCommand } from './commands/agentPlugins';
 import { registerCleanCommand } from './commands/clean';
 import { registerInitCommand } from './commands/init';
+import { registerPlanCopilotPromptsCommand } from './commands/planCopilotPrompts';
 import { registerPreviewCommand } from './commands/preview';
 import { registerProfileCommand } from './commands/profile';
 import { registerPromoteCommand } from './commands/promote';
@@ -25,6 +26,7 @@ export function createProgram(): Command {
         .option('-w, --workspace <path>', 'Workspace root directory', process.cwd());
 
     registerStatusCommand(program);
+    registerPlanCopilotPromptsCommand(program);
     registerAgentPluginsCommand(program);
     registerPreviewCommand(program);
     registerApplyCommand(program);
