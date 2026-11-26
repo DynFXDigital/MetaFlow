@@ -219,6 +219,8 @@ description: Shared repository-level metadata for this workspace.
 | `metaflow.logLevel`                 | `info`  | Log verbosity (debug/info/warn/error)                                                                                                                                        |
 | `metaflow.repoUpdateCheckInterval`  | `daily` | Background cadence for checking git-backed metadata repos for upstream updates (`hourly`, `daily`, `weekly`, `monthly`)                                                      |
 
+See [MetaFlow and the GitHub Copilot harness](../docs/copilot-harness.md) for repository delivery, plugin installation, and migration from Local.
+
 ## Managed State
 
 MetaFlow persists local operational state in `.metaflow/state.json`.

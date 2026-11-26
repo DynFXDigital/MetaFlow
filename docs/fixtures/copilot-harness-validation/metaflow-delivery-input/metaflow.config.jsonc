@@ -1,0 +1,27 @@
+{
+  "compatibilityVersion": 6,
+  "metadataRepos": [
+    {
+      "id": "primary",
+      "localPath": ".ai/ai-metadata"
+    }
+  ],
+  "layerSources": [
+    {
+      "repoId": "primary",
+      "path": "company/core"
+    }
+  ],
+  "profiles": {
+    "default": {
+      "enabledCapabilities": ["primary:company/core"]
+    }
+  },
+  "activeProfile": "default",
+  "fileNamingStrategy": "original-unless-conflict",
+  "injection": {
+    "instructions": "synchronize",
+    "skills": "synchronize",
+    "agents": "synchronize"
+  }
+}

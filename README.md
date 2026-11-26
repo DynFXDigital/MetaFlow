@@ -176,6 +176,8 @@ Current scope:
 - legacy top-level `hooks.preApply` and `hooks.postApply` remain settings-backed script paths; they are distinct from Copilot plugin hook configuration
 - `plugin.json` must exist at the capability root and its shared `name` and `description` should agree with `README.md`.
 
+See [MetaFlow and the GitHub Copilot harness](docs/copilot-harness.md) for repository delivery, plugin installation, and migration from Local.
+
 ## Where to go next
 
 | Topic                                                                         | Document                                                               |

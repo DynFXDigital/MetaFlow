@@ -1,0 +1,5 @@
+{
+  "skillDirectories": ["custom/skills"],
+  "agentDirectories": ["custom/agents"],
+  "instructionDirectories": ["custom/instructions"]
+}
