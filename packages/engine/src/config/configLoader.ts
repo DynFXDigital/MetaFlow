@@ -157,22 +157,13 @@ export function validateConfig(config: MetaFlowConfig, workspaceRoot?: string): 
         } else {
             const synchronization = config.synchronization as Record<string, unknown>;
             for (const key of Object.keys(synchronization)) {
-                if (key !== 'repoWideCopilotInstructions') {
+                if (key !== 'repoWideCopilotInstructions' && key !== 'copilotNativeHooks') {
                     errors.push({
                         message: `"synchronization.${key}" is not a supported configuration key.`,
                     });
+                } else if (typeof synchronization[key] !== 'boolean') {
+                    errors.push({ message: `"synchronization.${key}" must be a boolean.` });
                 }
-            }
-            if (
-                Object.prototype.hasOwnProperty.call(
-                    synchronization,
-                    'repoWideCopilotInstructions',
-                ) &&
-                typeof synchronization.repoWideCopilotInstructions !== 'boolean'
-            ) {
-                errors.push({
-                    message: '"synchronization.repoWideCopilotInstructions" must be a boolean.',
-                });
             }
         }
     }

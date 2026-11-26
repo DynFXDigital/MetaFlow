@@ -78,6 +78,7 @@ export function registerPreviewCommand(program: Command): void {
                         config.synchronization?.repoWideCopilotInstructions === true,
                         authorization,
                         loaded.configPath,
+                        config.synchronization?.copilotNativeHooks === true,
                     );
                     const conflicts = resolveSurfacedFileConflicts(config, workspaceRoot);
                     const warnings = formatSurfacedConflictWarnings(conflicts);

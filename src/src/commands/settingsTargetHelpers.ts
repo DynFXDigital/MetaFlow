@@ -99,14 +99,81 @@ export function mergeSettingsValue(existing: unknown, managed: unknown): unknown
     return managed;
 }
 
+/** Discovery maps can contain user-authored disablement and registrations. */
+export function isOwnedLocationSetting(key: string): boolean {
+    return key === 'chat.hookFilesLocations' || key === 'chat.pluginLocations';
+}
+
+export function planManagedLocationSetting(
+    workspaceRoot: string,
+    existing: unknown,
+    desired: unknown,
+    previous: unknown,
+    scopes: unknown[],
+): { value: unknown; managed: Record<string, unknown> } {
+    const entries = (value: unknown): Array<[string, unknown]> =>
+        value && typeof value === 'object' && !Array.isArray(value) ? Object.entries(value) : [];
+    const locationIdentity = (value: string): string => {
+        const resolved = path.resolve(workspaceRoot, value.replace(/\\/g, '/'));
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    };
+    const disabled = new Set(
+        scopes
+            .flatMap(entries)
+            .filter(([, value]) => value === false)
+            .map(([key]) => locationIdentity(key)),
+    );
+    const remainder = removeSettingsEntries(existing, previous, true);
+    const existingLocations = new Set(entries(remainder).map(([key]) => locationIdentity(key)));
+    const owned = new Map<string, unknown>();
+    for (const [key, value] of entries(desired)) {
+        const identity = locationIdentity(key);
+        if (!disabled.has(identity) && !existingLocations.has(identity)) {
+            owned.set(key, value);
+            existingLocations.add(identity);
+        }
+    }
+    const managed = Object.fromEntries(owned);
+    return {
+        value: owned.size ? mergeSettingsValue(remainder, managed) : remainder,
+        managed,
+    };
+}
+
 /**
  * Remove MetaFlow-managed entries from an existing settings value.
  * Object maps: remove managed keys. Arrays: remove managed elements.
  * Returns undefined if the result is empty (signals key removal).
  */
-export function removeSettingsEntries(existing: unknown, managed: unknown): unknown {
+export function removeSettingsEntries(
+    existing: unknown,
+    managed: unknown,
+    preserveChanges = false,
+): unknown {
     if (existing === null || existing === undefined) {
         return undefined;
+    }
+
+    if (preserveChanges) {
+        if (
+            typeof existing !== 'object' ||
+            Array.isArray(existing) ||
+            typeof managed !== 'object' ||
+            managed === null ||
+            Array.isArray(managed)
+        ) {
+            return existing;
+        }
+        const previous = managed as Record<string, unknown>;
+        const entries = Object.entries(existing);
+        const remaining = entries.filter(
+            ([key, value]) =>
+                !Object.prototype.hasOwnProperty.call(previous, key) || previous[key] !== value,
+        );
+        if (remaining.length === entries.length) {
+            return existing;
+        }
+        return remaining.length ? Object.fromEntries(remaining) : undefined;
     }
 
     // Object map: remove managed keys
@@ -296,6 +363,7 @@ export function pruneBundledMetaFlowSettingsEntries(
         for (const key of Object.keys(result)) {
             if (
                 isBundledMetaFlowPath(key, expectedSuffix) &&
+                (!isOwnedLocationSetting(settingKey) || result[key] === true) &&
                 !retained.has(normalizeSettingsPath(key))
             ) {
                 delete result[key];

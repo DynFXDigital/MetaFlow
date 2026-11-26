@@ -35,6 +35,10 @@ function toLocationMap(paths: string[]): LocationMap {
     return Object.fromEntries(entries);
 }
 
+export function isCopilotRepositoryHookPath(relativePath: string): boolean {
+    return /^\.github\/hooks\/[^/]+\.json$/.test(relativePath.replace(/\\/g, '/'));
+}
+
 export function resolvePluginRootPath(file: EffectiveFile): string | undefined {
     const normalized = file.relativePath.replace(/\\/g, '/');
     const rawSegments = normalized.split('/').filter((segment) => segment.length > 0);
@@ -111,12 +115,19 @@ export function computeSettingsEntries(
                 ? rawSegments.slice(1)
                 : rawSegments;
         const topDir = relativeSegments[0];
-        if (topDir === 'hooks' || normalized === 'hooks.json') {
+        if (topDir === 'hooks' || topDir === 'hooks.json') {
+            const hookLocation = toWorkspaceRelative(workspaceRoot, file.sourcePath);
+            if (
+                path.extname(file.sourcePath).toLowerCase() !== '.json' ||
+                isCopilotRepositoryHookPath(hookLocation)
+            ) {
+                continue;
+            }
             const hookPluginRoot = resolvePluginRootPath(file);
             if (hookPluginRoot && pluginRootPaths.has(path.resolve(hookPluginRoot))) {
                 continue;
             }
-            settingsHookFiles.add(toWorkspaceRelative(workspaceRoot, file.sourcePath));
+            settingsHookFiles.add(hookLocation);
             continue;
         }
 
@@ -136,8 +147,8 @@ export function computeSettingsEntries(
 
     // Map artifact types to VS Code setting keys
     const settingsMap: Record<string, string[]> = {
-            instructions: ['chat.instructionsFilesLocations'],
-            prompts: ['chat.promptFilesLocations'],
+        instructions: ['chat.instructionsFilesLocations'],
+        prompts: ['chat.promptFilesLocations'],
         agents: ['chat.agentFilesLocations'],
         skills: ['chat.agentSkillsLocations'],
     };
@@ -174,13 +185,19 @@ export function computeSettingsEntries(
             const preApplyPath = path.isAbsolute(legacyHooks.preApply)
                 ? legacyHooks.preApply
                 : path.join(workspaceRoot, legacyHooks.preApply);
-            hookLocations.add(toWorkspaceRelative(workspaceRoot, preApplyPath));
+            const location = toWorkspaceRelative(workspaceRoot, preApplyPath);
+            if (!isCopilotRepositoryHookPath(location)) {
+                hookLocations.add(location);
+            }
         }
         if (legacyHooks?.postApply) {
             const postApplyPath = path.isAbsolute(legacyHooks.postApply)
                 ? legacyHooks.postApply
                 : path.join(workspaceRoot, legacyHooks.postApply);
-            hookLocations.add(toWorkspaceRelative(workspaceRoot, postApplyPath));
+            const location = toWorkspaceRelative(workspaceRoot, postApplyPath);
+            if (!isCopilotRepositoryHookPath(location)) {
+                hookLocations.add(location);
+            }
         }
 
         if (hookLocations.size > 0) {

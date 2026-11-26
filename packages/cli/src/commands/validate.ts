@@ -56,6 +56,7 @@ export function registerValidateCommand(program: Command): void {
                         effectiveFiles: files,
                         fileNamingStrategy: config.fileNamingStrategy,
                         layerSources: config.layerSources,
+                        copilotNativeHooks: config.synchronization?.copilotNativeHooks === true,
                         synchronizationPolicy:
                             !migrationRequired &&
                             config.synchronization?.repoWideCopilotInstructions === true,

@@ -50,6 +50,7 @@ import {
     inspectAgentPluginPackage,
     inspectAgentPluginPackageCandidate,
     collectAgentPluginHookWarnings,
+    collectCopilotHookMigrationWarnings,
     resolveCapabilityDescriptorPath,
     resolvePathFromWorkspace,
     applyProfile,
@@ -66,6 +67,8 @@ import {
     projectResolvedPiAgentPluginSkills,
     projectConfigForAgentMetadataAudit,
     computePluginRootPaths,
+    describeCopilotDelivery,
+    formatCopilotDelivery,
     computeSettingsEntries,
     computeSettingsKeysToRemove,
     checkAllDrift,
@@ -165,6 +168,8 @@ import {
     computeLegacySettingsEntriesFromEffectiveFiles,
     isSettingsInjectionTarget,
     mergeSettingsValue,
+    isOwnedLocationSetting,
+    planManagedLocationSetting,
     pruneBundledMetaFlowSettingsEntries,
     removeSettingsEntries,
     resolveTarget,
@@ -629,7 +634,7 @@ async function updateManagedCopilotPluginSettings(
     }
 
     const nextEnabledPlugins = (() => {
-        const enabledPlugins: Record<string, boolean> = {};
+        let enabledPlugins: Record<string, boolean> = {};
 
         if (existing !== undefined) {
             const parseErrors: jsonc.ParseError[] = [];
@@ -655,15 +660,20 @@ async function updateManagedCopilotPluginSettings(
             }
 
             const parsedObject = (parsed ?? {}) as Record<string, unknown>;
-            if (isBooleanRecord(parsedObject.enabledPlugins)) {
-                for (const [pluginUri, enabled] of Object.entries(parsedObject.enabledPlugins)) {
-                    enabledPlugins[pluginUri] = enabled;
+            if (parsedObject.enabledPlugins !== undefined) {
+                if (!isBooleanRecord(parsedObject.enabledPlugins)) {
+                    throw new Error(
+                        'Copilot enabledPlugins must be an object containing boolean values.',
+                    );
                 }
+                enabledPlugins = { ...parsedObject.enabledPlugins };
             }
         }
 
         for (const pluginUri of normalizedPrevious) {
-            delete enabledPlugins[pluginUri];
+            if (enabledPlugins[pluginUri] === true) {
+                delete enabledPlugins[pluginUri];
+            }
         }
 
         const normalizedNextSet = new Set(normalizedNext);
@@ -673,6 +683,7 @@ async function updateManagedCopilotPluginSettings(
                 pluginPath !== undefined &&
                 normalizedConfiguredRoots.some((root) => isPathWithin(pluginPath, root));
             if (
+                enabledPlugins[pluginUri] === true &&
                 !normalizedNextSet.has(pluginUri) &&
                 (isBundledMetaFlowPluginUri(pluginUri) || isConfiguredMetadataPlugin)
             ) {
@@ -681,7 +692,9 @@ async function updateManagedCopilotPluginSettings(
         }
 
         for (const pluginUri of normalizedNext) {
-            enabledPlugins[pluginUri] = true;
+            if (!Object.hasOwn(enabledPlugins, pluginUri)) {
+                enabledPlugins[pluginUri] = true;
+            }
         }
 
         return Object.fromEntries(
@@ -3213,7 +3226,10 @@ function resolveOverlay(
     files = applyProfile(files, profile);
 
     classifyFiles(files, injection, config.layerSources);
-    for (const warning of collectAgentPluginHookWarnings(files)) {
+    for (const warning of [
+        ...collectAgentPluginHookWarnings(files),
+        ...collectCopilotHookMigrationWarnings(files, workspaceRoot, config),
+    ]) {
         appendCapabilityWarning(warning);
     }
     return {
@@ -5575,6 +5591,30 @@ export async function injectWorkspaceSettings(
                 const existing = wsConfig.inspect(key);
                 let scopeValue = getScopeValue(existing, entryTarget.effective);
                 const newValue = entriesByKey.get(key);
+                if (isOwnedLocationSetting(key)) {
+                    if (entryTarget.effective !== target.effective) {
+                        await cleanManagedEntriesFromScope(
+                            wsConfig,
+                            target.effective,
+                            { [key]: previousState.managedEntries?.[target.effective]?.[key] },
+                            workspace,
+                        );
+                    }
+                    const planned = planManagedLocationSetting(
+                        workspace.uri.fsPath,
+                        scopeValue,
+                        newValue,
+                        previousState.managedEntries?.[entryTarget.effective]?.[key],
+                        [existing?.globalValue, existing?.workspaceValue, existing?.workspaceFolderValue],
+                    );
+                    if (planned.value !== scopeValue) {
+                        await wsConfig.update(key, planned.value, entryTarget.configurationTarget);
+                    }
+                    if (Object.keys(planned.managed).length > 0) {
+                        (newManagedEntriesByScope[entryTarget.effective] ??= {})[key] = planned.managed;
+                    }
+                    continue;
+                }
                 scopeValue = pruneBundledMetaFlowSettingsEntries(scopeValue, key, newValue);
 
                 if (newValue === undefined) {
@@ -5746,8 +5786,10 @@ async function cleanManagedEntriesFromScope(
         try {
             const inspection = scopeConfig.inspect(key);
             const scopeValue = getScopeValue(inspection, scope);
-            const cleaned = removeSettingsEntries(scopeValue, managed);
-            await scopeConfig.update(key, cleaned, configTarget);
+            const cleaned = removeSettingsEntries(scopeValue, managed, isOwnedLocationSetting(key));
+            if (cleaned !== scopeValue) {
+                await scopeConfig.update(key, cleaned, configTarget);
+            }
         } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
             logWarn(`Settings cleanup skipped (${key}, ${scope}): ${msg}`);
@@ -5781,6 +5823,9 @@ export async function clearManagedWorkspaceSettings(
         ];
 
         for (const key of keysToRemove) {
+            if (isOwnedLocationSetting(key)) {
+                continue;
+            }
             for (const target of targets) {
                 try {
                     // Skip workspaceFolder cleanup if nothing is set there. This avoids
@@ -6737,6 +6782,7 @@ export function registerCommands(
                                     true,
                             authorization,
                             state.configPath,
+                            attested.config.synchronization?.copilotNativeHooks === true,
                         ),
                 );
                 showOutputChannel();
@@ -6830,6 +6876,8 @@ export function registerCommands(
                                     activeProfile: state.activeProfile,
                                     fileNamingStrategy: attested.config.fileNamingStrategy,
                                     layerSources: attested.config.layerSources,
+                                    copilotNativeHooks:
+                                        attested.config.synchronization?.copilotNativeHooks === true,
                                     synchronizationPolicy:
                                         attested.migrationRequired !== true &&
                                         attested.config.synchronization
@@ -7028,6 +7076,18 @@ export function registerCommands(
             emitInfo(`Settings Injection Target: ${managedSettingsSummary.target}`);
             emitInfo(`Settings Injection Keys: ${managedSettingsSummary.keys}`);
             emitInfo(`Injection Modes: ${formatInjectionModesSummary(state.config)}`);
+            const chatConfig = vscode.workspace.getConfiguration('chat', ws.uri);
+            const copilot = describeCopilotDelivery(state.effectiveFiles, {
+                config: state.config,
+                editorPluginsEnabled: chatConfig.get<boolean>('plugins.enabled'),
+                editorRepositoryHooksEnabled: chatConfig.inspect<boolean>('useHooks')?.globalValue,
+            });
+            emitInfo(
+                `Copilot delivery context: VS Code ${vscode.version}, execution host ${vscode.env.remoteName ?? 'local'}`,
+            );
+            for (const line of formatCopilotDelivery(copilot)) {
+                emitInfo(line);
+            }
             if (state.agentPluginConformance) {
                 const conformance = state.agentPluginConformance;
                 emitInfo(

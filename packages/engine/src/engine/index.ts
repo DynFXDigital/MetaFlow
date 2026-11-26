@@ -28,7 +28,18 @@ export {
     buildCapabilityPluginMarketplaceManifest,
     canonicalizePluginMetadataJson,
 } from './pluginCatalog';
+export {
+    describeCopilotDelivery,
+    formatCopilotDelivery,
+    parseCopilotPluginInventory,
+} from './copilotDelivery';
 export { collectAgentPluginHookWarnings } from './agentPluginHookValidator';
+export {
+    collectCopilotHookMigrationWarnings,
+    isCopilotRepositoryHookPath,
+    validateCopilotHookConfig,
+} from './copilotHookMigration';
+export type { CopilotHookMigrationOptions } from './copilotHookMigration';
 export { detectSurfacedFileConflicts, formatSurfacedFileConflictMessage } from './conflictDetector';
 export type { DetectSurfacedFileConflictsOptions } from './conflictDetector';
 export { applyProfile } from './profileEngine';

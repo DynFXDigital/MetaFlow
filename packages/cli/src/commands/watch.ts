@@ -44,6 +44,7 @@ function applyWorkspaceTargets(
         activeProfile: config.activeProfile,
         fileNamingStrategy: config.fileNamingStrategy,
         layerSources: config.layerSources,
+        copilotNativeHooks: config.synchronization?.copilotNativeHooks === true,
         synchronizationPolicy:
             !migrationRequired && config.synchronization?.repoWideCopilotInstructions === true,
         rootSynchronizationAuthorization: authorization,

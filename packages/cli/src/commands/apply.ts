@@ -48,6 +48,7 @@ export function registerApplyCommand(program: Command): void {
                             activeProfile: config.activeProfile,
                             fileNamingStrategy: config.fileNamingStrategy,
                             layerSources: config.layerSources,
+                            copilotNativeHooks: config.synchronization?.copilotNativeHooks === true,
                             synchronizationPolicy:
                                 attested.migrationRequired !== true &&
                                 config.synchronization?.repoWideCopilotInstructions === true,

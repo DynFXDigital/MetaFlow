@@ -14,8 +14,10 @@ import type { LayerSource } from '../config/configSchema';
 
 /** Per-file managed state entry. */
 export interface ManagedFileState {
-    /** SHA-256 content hash of the file body (after provenance header removal). */
+    /** SHA-256 content hash of the synchronized body or exact bytes. */
     contentHash: string;
+    /** Exact-byte synchronization without an embedded provenance header. */
+    contentHashMode?: 'raw';
     /** Layer that contributed this file. */
     sourceLayer: string;
     /** Original relative path within the source layer. */
@@ -80,25 +82,20 @@ export interface ManagedState {
 const STATE_DIR = '.metaflow';
 const STATE_FILE = 'state.json';
 const CURRENT_VERSION = 1;
-const MANAGED_FILE_STATE_KEYS: readonly (keyof ManagedFileState)[] = [
-    'contentHash',
-    'sourceLayer',
+const MANAGED_FILE_STATE_KEYS = [
     'sourceRelativePath',
     'sourceRepo',
     'sourceCommit',
-];
+] as const;
 
 function canonicalizeManagedFileState(state: ManagedFileState): ManagedFileState {
     const ordered: ManagedFileState = {
         contentHash: state.contentHash,
         sourceLayer: state.sourceLayer,
+        ...(state.contentHashMode === 'raw' ? { contentHashMode: 'raw' } : {}),
     };
 
     for (const key of MANAGED_FILE_STATE_KEYS) {
-        if (key === 'contentHash' || key === 'sourceLayer') {
-            continue;
-        }
-
         const value = state[key];
         if (value !== undefined) {
             ordered[key] = value;
@@ -219,11 +216,11 @@ function canonicalizeManagedState(state: ManagedState): ManagedState {
 /**
  * Compute SHA-256 hash of content.
  *
- * @param content String content to hash.
+ * @param content Text or file bytes to hash.
  * @returns `sha256:<hex>` hash string.
  */
-export function computeContentHash(content: string): string {
-    const hash = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+export function computeContentHash(content: string | Buffer): string {
+    const hash = crypto.createHash('sha256').update(content).digest('hex');
     return `sha256:${hash}`;
 }
 

@@ -22,6 +22,26 @@ export interface DriftResult {
     expectedHash?: string;
 }
 
+/** Check workspace-owned paths without following symlinks or junctions. */
+export function isUnlinkedWorkspacePath(workspaceRoot: string, fullPath: string): boolean {
+    const relativePath = path.relative(workspaceRoot, fullPath);
+    if (path.isAbsolute(relativePath) || relativePath.split(path.sep).includes('..')) {
+        return false;
+    }
+    let candidate = workspaceRoot;
+    try {
+        for (const segment of relativePath.split(path.sep).filter(Boolean)) {
+            candidate = path.join(candidate, segment);
+            if (fs.lstatSync(candidate, { throwIfNoEntry: false })?.isSymbolicLink()) {
+                return false;
+            }
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Check drift status for a single managed file.
  *
@@ -48,6 +68,10 @@ export function checkDrift(
         return { relativePath, status: 'missing' };
     }
 
+    if (fileState.contentHashMode === 'raw' && !isUnlinkedWorkspacePath(workspaceRoot, fullPath)) {
+        return { relativePath, status: 'drifted', expectedHash: fileState.contentHash };
+    }
+
     if (!fs.existsSync(fullPath)) {
         return {
             relativePath,
@@ -56,8 +80,11 @@ export function checkDrift(
         };
     }
 
-    const content = fs.readFileSync(fullPath, 'utf-8');
-    const body = stripProvenanceHeader(content);
+    const content = fs.readFileSync(fullPath);
+    const body =
+        fileState.contentHashMode === 'raw'
+            ? content
+            : stripProvenanceHeader(content.toString('utf8'));
     const currentHash = computeContentHash(body);
 
     if (currentHash === fileState.contentHash) {

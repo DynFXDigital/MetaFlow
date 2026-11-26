@@ -1,8 +1,13 @@
+import * as fs from 'fs';
 import { Command } from 'commander';
 import {
     auditAgentMetadataConformance,
     checkDrift,
+    collectCopilotHookMigrationWarnings,
     computeSettingsEntries,
+    describeCopilotDelivery,
+    formatCopilotDelivery,
+    parseCopilotPluginInventory,
     loadManagedState,
     projectConfigForAgentMetadataAudit,
     resolveLayers,
@@ -77,7 +82,8 @@ export function registerStatusCommand(program: Command): void {
         .command('status')
         .description('Show overlay status')
         .option('--json', 'Output as JSON')
-        .action((options: { json?: boolean }) => {
+        .option('--copilot-plugin-list <file>', 'Inspect JSON saved by copilot plugin list --json')
+        .action((options: { json?: boolean; copilotPluginList?: string }) => {
             const workspaceRoot = getWorkspaceRoot(program);
             const loaded = loadConfigOrExit(workspaceRoot);
             if (!loaded) {
@@ -105,13 +111,33 @@ export function registerStatusCommand(program: Command): void {
                       ]
                     : [];
             const files = resolveEffectiveFiles(config, workspaceRoot);
+            let cliInventory;
+            if (options.copilotPluginList) {
+                try {
+                    cliInventory = parseCopilotPluginInventory(
+                        fs.readFileSync(options.copilotPluginList, 'utf8'),
+                    );
+                } catch (error) {
+                    console.error(
+                        `Could not read the Copilot plugin inventory: ${(error as Error).message}`,
+                    );
+                    process.exitCode = 1;
+                    return;
+                }
+            }
+            const copilot = describeCopilotDelivery(files, { cliInventory, config });
             const layers = resolveLayers(projectConfigForAgentMetadataAudit(config), workspaceRoot);
             const agentPlugins = auditAgentMetadataConformance(
                 layers,
                 resolveAgentPluginDisposition(config),
             );
             const conflicts = resolveSurfacedFileConflicts(config, workspaceRoot);
-            const warnings = formatSurfacedConflictWarnings(conflicts);
+            const warnings = [
+                ...formatSurfacedConflictWarnings(conflicts),
+                ...collectCopilotHookMigrationWarnings(files, workspaceRoot, config).map(
+                    formatAgentPluginDiagnostic,
+                ),
+            ];
             const settings = files.filter((f) => f.classification === 'settings').length;
             const synchronized = files.filter((f) => f.classification === 'synchronized').length;
             const activeProfile = config.activeProfile
@@ -171,6 +197,7 @@ export function registerStatusCommand(program: Command): void {
                         retained,
                     },
                     agentPlugins,
+                    copilot,
                     sources,
                     files: { total: files.length, settings, synchronized },
                 };
@@ -259,6 +286,9 @@ export function registerStatusCommand(program: Command): void {
                 for (const summary of settingsEntrySummary) {
                     console.log(`  - ${summary}`);
                 }
+            }
+            for (const line of formatCopilotDelivery(copilot)) {
+                console.log(line);
             }
             if (sources.length > 0) {
                 console.log(`Sources: ${sources.length}`);

@@ -364,6 +364,11 @@
           "type": "boolean",
           "default": false,
           "description": "Allow MetaFlow to write the canonical .github/copilot-instructions.md output."
+        },
+        "copilotNativeHooks": {
+          "type": "boolean",
+          "default": false,
+          "description": "Deliver reviewed, synchronized Copilot hook files and supporting files under .github/hooks using their original paths and bytes."
         }
       }
     },

@@ -139,6 +139,8 @@ export interface HooksConfig {
 export interface SynchronizationConfig {
     /** Explicit consent to write `.github/copilot-instructions.md`. */
     repoWideCopilotInstructions?: boolean;
+    /** Explicit consent to deliver synchronized hook trees under `.github/hooks`. */
+    copilotNativeHooks?: boolean;
 }
 
 /** Project-local Pi projection target. Omission and false are both disabled. */

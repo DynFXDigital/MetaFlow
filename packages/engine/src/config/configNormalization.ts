@@ -192,6 +192,9 @@ function orderSynchronizationConfig(
         ...(config.repoWideCopilotInstructions !== undefined
             ? { repoWideCopilotInstructions: config.repoWideCopilotInstructions }
             : {}),
+        ...(config.copilotNativeHooks !== undefined
+            ? { copilotNativeHooks: config.copilotNativeHooks }
+            : {}),
     };
 }
 

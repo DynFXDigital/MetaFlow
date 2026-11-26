@@ -4,12 +4,43 @@ import {
     computeLegacySettingsEntriesFromEffectiveFiles,
     isSettingsInjectionTarget,
     mergeSettingsValue,
+    planManagedLocationSetting,
     pruneBundledMetaFlowSettingsEntries,
     removeSettingsEntries,
     resolveTarget,
 } from '../../commands/settingsTargetHelpers';
 
 suite('settingsTargetHelpers', () => {
+    test('hook and plugin location planning preserves disabled and user-owned entries', () => {
+        const existing = {
+            'hooks/disabled.json': false,
+            'hooks/user.json': true,
+            'hooks/stale.json': true,
+        };
+        const desired = {
+            'hooks/disabled.json': true,
+            'hooks/user.json': true,
+            'hooks/inherited.json': true,
+            'hooks/new.json': true,
+        };
+        const previous = { 'hooks/disabled.json': true, 'hooks/stale.json': true };
+        const expectedManaged = { 'hooks/new.json': true };
+        const plan = planManagedLocationSetting(process.cwd(), existing, desired, previous, [
+            existing,
+            { './hooks/inherited.json': false },
+        ]);
+        assert.deepStrictEqual(plan.value, {
+            'hooks/disabled.json': false,
+            'hooks/user.json': true,
+            ...expectedManaged,
+        });
+        assert.deepStrictEqual(plan.managed, expectedManaged);
+        assert.deepStrictEqual(removeSettingsEntries(plan.value, expectedManaged, true), {
+            'hooks/disabled.json': false,
+            'hooks/user.json': true,
+        });
+    });
+
     function makeFile(
         relativePath: string,
         classification: 'settings' | 'plugin' | 'synchronized',

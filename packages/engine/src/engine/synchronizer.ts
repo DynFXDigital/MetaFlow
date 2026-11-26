@@ -23,7 +23,13 @@ import {
     saveManagedState,
     createEmptyState,
 } from './managedState';
-import { checkDrift } from './driftDetector';
+import { checkDrift, isUnlinkedWorkspacePath } from './driftDetector';
+import {
+    assertUniqueCopilotRepositoryHooks,
+    isCopilotRepositoryHookPath,
+    validateCopilotHookConfig,
+} from './copilotHookMigration';
+import { computePluginRootPaths, resolvePluginRootPath } from './settingsInjector';
 
 /** Default output directory relative to workspace root. */
 const DEFAULT_OUTPUT_DIR = '.github';
@@ -102,6 +108,8 @@ export interface PlanSynchronizationOptions {
     rootSynchronizationAuthorization?: RootSynchronizationAuthorization;
     /** Config path bound to the operation-local proof. */
     rootSynchronizationConfigPath?: string;
+    /** Explicit consent to deliver the selected hook tree in Copilot's repository format. */
+    copilotNativeHooks?: boolean;
 }
 
 interface LoadedSynchronizationPlan extends SynchronizationPlan {
@@ -156,10 +164,50 @@ function normalizeRelativePath(relativePath: string): string {
     return relativePath.replace(/\\/g, '/');
 }
 
+function nativeHookTreePath(relativePath: string): string | undefined {
+    const candidate = normalizeRelativePath(relativePath).replace(/^\.github\//, '');
+    return candidate.startsWith('hooks/') &&
+        candidate
+            .split('/')
+            .every(
+                (segment) =>
+                    segment && segment !== '.' && segment !== '..' && !segment.includes(':'),
+            )
+        ? candidate
+        : undefined;
+}
+
+function assertNativeHookDestination(workspaceRoot: string, relativePath: string): void {
+    if (
+        !isUnlinkedWorkspacePath(
+            workspaceRoot,
+            path.join(workspaceRoot, DEFAULT_OUTPUT_DIR, relativePath),
+        )
+    ) {
+        throw new Error(
+            `Copilot hook synchronization requires a destination without symbolic links: ${relativePath}`,
+        );
+    }
+}
+
+function hasDriftedNativeHookConfig(
+    workspaceRoot: string,
+    outputDir: string,
+    state: ReturnType<typeof loadManagedState>,
+): boolean {
+    return Object.entries(state.files).some(
+        ([relativePath, entry]) =>
+            entry.contentHashMode === 'raw' &&
+            isCopilotRepositoryHookPath(`${outputDir}/${relativePath}`) &&
+            checkDrift(workspaceRoot, outputDir, relativePath, state).status === 'drifted',
+    );
+}
+
 function isManagedFileStateEquivalent(
     fileState: ManagedFileState | undefined,
     entry: PlannedSynchronizedFile,
     contentHash: string,
+    contentHashMode: ManagedFileState['contentHashMode'],
 ): boolean {
     if (!fileState || fileState.sourceCommit !== undefined) {
         return false;
@@ -167,6 +215,7 @@ function isManagedFileStateEquivalent(
 
     return (
         fileState.contentHash === contentHash &&
+        fileState.contentHashMode === contentHashMode &&
         fileState.sourceLayer === entry.file.sourceLayer &&
         fileState.sourceRelativePath === normalizeRelativePath(entry.file.relativePath) &&
         fileState.sourceRepo === entry.file.sourceRepo
@@ -290,10 +339,31 @@ function formatSynchronizationPlanningError(
 
 function loadSynchronizationPlan(options: PlanSynchronizationOptions): LoadedSynchronizationPlan {
     const outputDir = options.outputDir ?? DEFAULT_OUTPUT_DIR;
+    const nativeHooks = options.copilotNativeHooks === true;
+    if (
+        nativeHooks &&
+        path.resolve(options.workspaceRoot, outputDir) !==
+            path.resolve(options.workspaceRoot, DEFAULT_OUTPUT_DIR)
+    ) {
+        throw new Error(
+            'Copilot repository hooks require the .github synchronization output directory.',
+        );
+    }
     const fileNamingStrategy = resolveFileNamingStrategy(options.fileNamingStrategy);
     const strategyByLayer = buildFileNamingStrategyMap(options.layerSources);
     const state = loadManagedState(options.workspaceRoot);
+    const previousNativeSources = new Set(
+        Object.values(state.files)
+            .filter((entry) => entry.contentHashMode === 'raw' && entry.sourceRelativePath)
+            .map((entry) =>
+                buildSourceIdentity(entry.sourceRelativePath!, entry.sourceLayer, entry.sourceRepo),
+            ),
+    );
     const synchronizedFiles: PlannedSynchronizedFile[] = [];
+    const nativeHookDestinations: Array<{ sourcePath: string; destinationPath: string }> = [];
+    const pluginRoots = nativeHooks
+        ? new Set(computePluginRootPaths(options.effectiveFiles).map((root) => path.resolve(root)))
+        : undefined;
     const contendersByDestination = new Map<string, PlannedSynchronizedFile[]>();
     const synchronizationPolicy = options.synchronizationPolicy === true;
     const hasRootFile =
@@ -319,23 +389,62 @@ function loadSynchronizationPlan(options: PlanSynchronizationOptions): LoadedSyn
         if (isRepoWideCopilotInstructionsFile(file) && !synchronizationPolicy) {
             continue;
         }
+        const sourceRelativePath = normalizeRelativePath(file.relativePath);
+        const nativeRelativePath = nativeHookTreePath(sourceRelativePath);
+        if (
+            !nativeHooks &&
+            nativeRelativePath &&
+            previousNativeSources.has(
+                buildSourceIdentity(sourceRelativePath, file.sourceLayer, file.sourceRepo),
+            )
+        ) {
+            continue;
+        }
 
         const entry: PlannedSynchronizedFile = {
             destinationRelativePath: toSynchronizedRelativePath(
                 file,
                 resolveEffectiveFileNamingStrategy(file, fileNamingStrategy, strategyByLayer),
+                nativeHooks,
             ),
-            sourceRelativePath: normalizeRelativePath(file.relativePath),
+            sourceRelativePath,
             sourceLayer: file.sourceLayer,
             sourceRepo: file.sourceRepo,
             sourcePath: file.sourcePath,
             file,
         };
+        if (nativeHooks && nativeRelativePath) {
+            assertNativeHookDestination(options.workspaceRoot, nativeRelativePath);
+            if (isCopilotRepositoryHookPath(`${DEFAULT_OUTPUT_DIR}/${nativeRelativePath}`)) {
+                const sourceRoot = resolvePluginRootPath(file);
+                if (sourceRoot && pluginRoots?.has(path.resolve(sourceRoot))) {
+                    throw new Error(
+                        `Copilot hook synchronization would copy ${file.relativePath} from a registered plugin. Choose one hook delivery source and keep its supporting files with it.`,
+                    );
+                }
+                const problems = validateCopilotHookConfig(file.sourcePath);
+                if (problems.length > 0) {
+                    throw new Error(`${file.sourcePath}: ${problems[0].message}`);
+                }
+                nativeHookDestinations.push({
+                    sourcePath: file.sourcePath,
+                    destinationPath: path.resolve(
+                        options.workspaceRoot,
+                        DEFAULT_OUTPUT_DIR,
+                        nativeRelativePath,
+                    ),
+                });
+            }
+        }
         synchronizedFiles.push(entry);
 
-        const contenders = contendersByDestination.get(entry.destinationRelativePath) ?? [];
+        const destinationKey =
+            nativeHooks && nativeRelativePath && process.platform === 'win32'
+                ? entry.destinationRelativePath.toLowerCase()
+                : entry.destinationRelativePath;
+        const contenders = contendersByDestination.get(destinationKey) ?? [];
         contenders.push(entry);
-        contendersByDestination.set(entry.destinationRelativePath, contenders);
+        contendersByDestination.set(destinationKey, contenders);
     }
 
     const collisions = Array.from(contendersByDestination.entries())
@@ -399,7 +508,8 @@ function loadSynchronizationPlan(options: PlanSynchronizationOptions): LoadedSyn
     if (
         fileNamingStrategy === 'original-unless-conflict' ||
         strategyByLayer !== undefined ||
-        hasRepoWideCopilotInstructions
+        hasRepoWideCopilotInstructions ||
+        nativeHooks
     ) {
         for (const entry of [...synchronizedFiles].sort(comparePlannedFiles)) {
             const drift = checkDrift(
@@ -415,7 +525,8 @@ function loadSynchronizationPlan(options: PlanSynchronizationOptions): LoadedSyn
                     fileNamingStrategy,
                     strategyByLayer,
                 ) === 'original-unless-conflict' ||
-                    isRepoWideCopilotInstructionsFile(entry.file))
+                    isRepoWideCopilotInstructionsFile(entry.file) ||
+                    (nativeHooks && nativeHookTreePath(entry.sourceRelativePath)))
             ) {
                 unmanagedConflicts.push({
                     destinationRelativePath: entry.destinationRelativePath,
@@ -435,6 +546,7 @@ function loadSynchronizationPlan(options: PlanSynchronizationOptions): LoadedSyn
             formatSynchronizationPlanningError(collisions, unmanagedConflicts, remapConflicts),
         );
     }
+    assertUniqueCopilotRepositoryHooks(options.workspaceRoot, nativeHookDestinations);
 
     const retainedFiles: PolicyRetainedFile[] = [];
     if (!synchronizationPolicy) {
@@ -468,10 +580,16 @@ function loadSynchronizationPlan(options: PlanSynchronizationOptions): LoadedSyn
 export function toSynchronizedRelativePath(
     file: EffectiveFile,
     fileNamingStrategy?: SyncFileNamingStrategy,
+    copilotNativeHooks = false,
 ): string {
     const normalizedPath = normalizeRelativePath(file.relativePath);
     if (isRepoWideCopilotInstructionsFile(file)) {
         return REPO_WIDE_COPILOT_INSTRUCTIONS_PATH;
+    }
+
+    const hookPath = copilotNativeHooks ? nativeHookTreePath(normalizedPath) : undefined;
+    if (hookPath) {
+        return hookPath;
     }
 
     if (resolveFileNamingStrategy(fileNamingStrategy) === 'original-unless-conflict') {
@@ -557,6 +675,7 @@ export interface ApplyOptions {
     synchronizationPolicy?: boolean;
     rootSynchronizationAuthorization?: RootSynchronizationAuthorization;
     rootSynchronizationConfigPath?: string;
+    copilotNativeHooks?: boolean;
 }
 
 /** Result of an apply operation. */
@@ -597,31 +716,61 @@ export function apply(options: ApplyOptions): ApplyResult {
         plan.synchronizedFiles.map((entry) => entry.destinationRelativePath),
     );
 
-    for (const entry of plan.synchronizedFiles) {
+    const isNativeHook = (entry: PlannedSynchronizedFile): boolean =>
+        options.copilotNativeHooks === true &&
+        nativeHookTreePath(entry.sourceRelativePath) !== undefined;
+    const isNativeHookConfig = (entry: PlannedSynchronizedFile): boolean =>
+        isNativeHook(entry) &&
+        isCopilotRepositoryHookPath(`${DEFAULT_OUTPUT_DIR}/${entry.destinationRelativePath}`);
+    // Publish the hook configuration after its supporting files.
+    const entries =
+        options.copilotNativeHooks === true
+            ? [...plan.synchronizedFiles].sort(
+                  (left, right) =>
+                      Number(isNativeHookConfig(left)) - Number(isNativeHookConfig(right)),
+              )
+            : plan.synchronizedFiles;
+    let nativeDependencySkipped = false;
+    for (const entry of entries) {
         const relPath = entry.destinationRelativePath;
         const file = entry.file;
+        const nativeHook = isNativeHook(entry);
+        const nativeConfig = isNativeHookConfig(entry);
+        if (nativeConfig && nativeDependencySkipped) {
+            result.skipped.push(relPath);
+            result.warnings.push(
+                `Skipped Copilot hook configuration because a supporting file could not be synchronized: ${relPath}`,
+            );
+            continue;
+        }
 
         // Check drift
         const drift = checkDrift(options.workspaceRoot, plan.outputDir, relPath, state);
-        if (drift.status === 'drifted' && !options.force) {
+        if (drift.status === 'drifted' && (!options.force || nativeHook)) {
             result.skipped.push(relPath);
             result.warnings.push(`Skipped drifted file: ${relPath}`);
+            nativeDependencySkipped ||= nativeHook && !nativeConfig;
             continue;
         }
 
         // Read source content
-        let sourceContent: string;
+        let sourceContent: Buffer;
         try {
-            sourceContent = fs.readFileSync(file.sourcePath, 'utf-8');
+            sourceContent = fs.readFileSync(file.sourcePath);
         } catch {
             result.warnings.push(`Cannot read source: ${file.sourcePath}`);
+            nativeDependencySkipped ||= nativeHook && !nativeConfig;
             continue;
         }
 
-        const synchronizedBody = sourceContent.endsWith('\n')
+        const sourceText = nativeHook ? '' : sourceContent.toString('utf8');
+        const synchronizedBody = nativeHook
             ? sourceContent
-            : `${sourceContent}\n`;
+            : sourceText.endsWith('\n')
+              ? sourceText
+              : `${sourceText}\n`;
         const contentHash = computeContentHash(synchronizedBody);
+        const contentHashMode = nativeHook ? 'raw' : undefined;
 
         // If the destination is still in sync and the source/ownership hash is
         // unchanged, avoid regenerating the timestamped provenance header and
@@ -629,7 +778,7 @@ export function apply(options: ApplyOptions): ApplyResult {
         if (
             !options.force &&
             drift.status === 'in-sync' &&
-            isManagedFileStateEquivalent(state.files[relPath], entry, contentHash)
+            isManagedFileStateEquivalent(state.files[relPath], entry, contentHash, contentHashMode)
         ) {
             result.skipped.push(relPath);
             continue;
@@ -645,18 +794,38 @@ export function apply(options: ApplyOptions): ApplyResult {
             contentHash,
         };
 
-        const header = generateProvenanceHeader(provenance);
-        const fullContent = synchronizedBody + '\n' + header;
+        const fullContent = nativeHook
+            ? sourceContent
+            : `${synchronizedBody}\n${generateProvenanceHeader(provenance)}`;
 
         // Write file
         const destPath = path.join(outPath, relPath);
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        fs.writeFileSync(destPath, fullContent, 'utf-8');
+        if (nativeHook) {
+            try {
+                assertNativeHookDestination(options.workspaceRoot, relPath);
+                fs.mkdirSync(path.dirname(destPath), { recursive: true });
+                fs.writeFileSync(destPath, sourceContent, {
+                    flag: drift.status === 'missing' ? 'wx' : 'w',
+                    mode: fs.statSync(file.sourcePath).mode & 0o777,
+                });
+            } catch (error) {
+                result.skipped.push(relPath);
+                result.warnings.push(
+                    `Cannot synchronize Copilot hook file ${relPath}: ${(error as Error).message}`,
+                );
+                nativeDependencySkipped ||= !nativeConfig;
+                continue;
+            }
+        } else {
+            fs.mkdirSync(path.dirname(destPath), { recursive: true });
+            fs.writeFileSync(destPath, fullContent);
+        }
         result.written.push(relPath);
 
         // Update managed state
         const fileState: ManagedFileState = {
             contentHash,
+            ...(contentHashMode ? { contentHashMode } : {}),
             sourceLayer: file.sourceLayer,
             sourceRelativePath: file.relativePath.replace(/\\/g, '/'),
             sourceRepo: file.sourceRepo,
@@ -666,12 +835,27 @@ export function apply(options: ApplyOptions): ApplyResult {
     }
 
     // Remove files no longer in overlay (only if in-sync)
+    const retainNativeDependencies = hasDriftedNativeHookConfig(
+        options.workspaceRoot,
+        plan.outputDir,
+        state,
+    );
     for (const trackedPath of Object.keys(state.files)) {
         if (!currentFiles.has(trackedPath)) {
             if (
                 trackedPath === REPO_WIDE_COPILOT_INSTRUCTIONS_PATH &&
                 options.synchronizationPolicy !== true
             ) {
+                continue;
+            }
+            if (
+                retainNativeDependencies &&
+                state.files[trackedPath].contentHashMode === 'raw' &&
+                !isCopilotRepositoryHookPath(`${plan.outputDir}/${trackedPath}`)
+            ) {
+                result.warnings.push(
+                    `Retained Copilot hook dependency while an edited hook configuration remains: ${trackedPath}`,
+                );
                 continue;
             }
             const drift = checkDrift(options.workspaceRoot, plan.outputDir, trackedPath, state);
@@ -716,7 +900,19 @@ export function clean(workspaceRoot: string, outputDir?: string): ApplyResult {
         retained: [],
     };
 
+    const retainNativeDependencies = hasDriftedNativeHookConfig(workspaceRoot, outDir, state);
     for (const relPath of Object.keys(state.files)) {
+        if (
+            retainNativeDependencies &&
+            state.files[relPath].contentHashMode === 'raw' &&
+            !isCopilotRepositoryHookPath(`${outDir}/${relPath}`)
+        ) {
+            result.skipped.push(relPath);
+            result.warnings.push(
+                `Retained Copilot hook dependency while an edited hook configuration remains: ${relPath}`,
+            );
+            continue;
+        }
         const drift = checkDrift(workspaceRoot, outDir, relPath, state);
         if (drift.status === 'in-sync' || drift.status === 'missing') {
             const fullPath = path.join(outPath, relPath);
@@ -758,6 +954,7 @@ export function preview(
     synchronizationPolicy?: boolean,
     rootSynchronizationAuthorization?: RootSynchronizationAuthorization,
     rootSynchronizationConfigPath?: string,
+    copilotNativeHooks?: boolean,
 ): PendingChange[] {
     const plan = loadSynchronizationPlan({
         workspaceRoot,
@@ -768,6 +965,7 @@ export function preview(
         synchronizationPolicy,
         rootSynchronizationAuthorization,
         rootSynchronizationConfigPath,
+        copilotNativeHooks,
     });
     const outDir = plan.outputDir;
     const state = plan.state;
@@ -812,6 +1010,7 @@ export function preview(
     }
 
     // Files to remove
+    const retainNativeDependencies = hasDriftedNativeHookConfig(workspaceRoot, outDir, state);
     for (const trackedPath of Object.keys(state.files)) {
         if (!currentFiles.has(trackedPath)) {
             if (
@@ -821,10 +1020,19 @@ export function preview(
                 continue;
             }
             const drift = checkDrift(workspaceRoot, outDir, trackedPath, state);
+            const retainedDependency =
+                retainNativeDependencies &&
+                state.files[trackedPath].contentHashMode === 'raw' &&
+                !isCopilotRepositoryHookPath(`${outDir}/${trackedPath}`);
             changes.push({
                 relativePath: trackedPath,
-                action: drift.status === 'drifted' ? 'skip' : 'remove',
-                reason: drift.status === 'drifted' ? 'drifted' : undefined,
+                action: drift.status === 'drifted' || retainedDependency ? 'skip' : 'remove',
+                reason:
+                    drift.status === 'drifted'
+                        ? 'drifted'
+                        : retainedDependency
+                          ? 'retained for edited Copilot hook'
+                          : undefined,
                 classification: 'synchronized',
                 sourceLayer: state.files[trackedPath].sourceLayer,
             });
