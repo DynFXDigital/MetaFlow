@@ -150,6 +150,8 @@ Projects can explicitly enable a skills-only Pi target with compatibility versio
 
 See [Pi Agent Plugins v1 target](docs/pi-agent-plugins-v1.md) for prerequisites, configuration, lifecycle, cleanup, and portability limits.
 
+> **Deprecated: Local-harness prompt files.** MetaFlow continues to deliver `.prompt.md` files for existing users, but VS Code runs them only in the deprecated Local harness. Use agent skills for new reusable Copilot-harness workflows. MetaFlow plugin commands are a separate feature.
+
 Plugin-first is now the built-in default for plugin-capable artifact types. A fresh MetaFlow config defaults `instructions`, `skills`, `agents`, and Copilot hook artifacts to `plugin`; prompts remain settings-backed because Copilot plugin discovery does not consume MetaFlow prompt directories directly.
 
 An explicit config looks like this:
@@ -170,7 +172,7 @@ When `MetaFlow: Apply` runs, MetaFlow injects those capability roots into the us
 Current scope:
 
 - `plugin` is the default mode for `instructions`, `skills`, `agents`, and hook artifacts (`hooks.json`, `hooks/**`, `com.github.copilot/**`, or `.github/hooks/**`)
-- `prompts` remain `settings` or `synchronize` because Copilot plugin discovery does not consume MetaFlow prompt directories directly
+- `prompts` remain `settings` or `synchronize` for Local-harness compatibility; `.prompt.md` files do not run in the Copilot harness and are deprecated
 - legacy top-level `hooks.preApply` and `hooks.postApply` remain settings-backed script paths; they are distinct from Copilot plugin hook configuration
 - `plugin.json` must exist at the capability root and its shared `name` and `description` should agree with `README.md`.
 

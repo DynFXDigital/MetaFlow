@@ -68,12 +68,12 @@ export const METAFLOW_NATIVE_CONTRIBUTIONS: readonly NativeContributionDescripto
     {
         kind: 'Chat participant',
         name: '@metaflow',
-        detail: 'Native MetaFlow assistant with review, author, and diagnose commands.',
+        detail: 'Deprecated: Local harness only. Use MetaFlow skills and agents in Copilot sessions.',
     },
     {
         kind: 'Participant commands',
         name: '/review · /author · /diagnose',
-        detail: 'Focused workflows available after invoking @metaflow.',
+        detail: 'Deprecated: available through @metaflow in Local sessions only.',
     },
     {
         kind: 'Custom agents',
@@ -88,7 +88,7 @@ export const METAFLOW_NATIVE_CONTRIBUTIONS: readonly NativeContributionDescripto
     {
         kind: 'Prompt files',
         name: 'Review and authoring prompts',
-        detail: 'Reusable slash-command prompts for review, reconciliation, and scaffolding.',
+        detail: 'Deprecated: prompt files run only in Local sessions. Use skills in Copilot sessions.',
     },
     {
         kind: 'Instructions',

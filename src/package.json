@@ -38,7 +38,7 @@
         "id": "dynfxdigital.metaflow-ai.metaflow",
         "name": "metaflow",
         "fullName": "MetaFlow",
-        "description": "Inspect, review, and author MetaFlow AI metadata capabilities.",
+        "description": "Deprecated: Local harness only. Use MetaFlow skills and agents in Copilot sessions.",
         "commands": [
           {
             "name": "review",
@@ -953,7 +953,7 @@
                 "synchronize"
               ],
               "default": "settings",
-              "description": "Injection mode for prompts artifacts"
+              "description": "Deprecated: prompt files run only in the Local harness. Use skills for Copilot sessions."
             },
             "commands": {
               "type": "string",
