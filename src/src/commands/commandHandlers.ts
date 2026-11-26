@@ -5600,9 +5600,10 @@ export async function injectWorkspaceSettings(
                             workspace,
                         );
                     }
+                    const pruned = pruneBundledMetaFlowSettingsEntries(scopeValue, key, newValue);
                     const planned = planManagedLocationSetting(
                         workspace.uri.fsPath,
-                        scopeValue,
+                        pruned,
                         newValue,
                         previousState.managedEntries?.[entryTarget.effective]?.[key],
                         [existing?.globalValue, existing?.workspaceValue, existing?.workspaceFolderValue],
