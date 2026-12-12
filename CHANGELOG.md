@@ -4,6 +4,20 @@ All notable repository-level changes are documented here.
 
 This project is currently in `v0.x` preview. Expect iterative changes while public APIs and workflows stabilize.
 
+## 0.4.11
+
+### Improved
+
+- Save plugin and repository checkbox changes in order and refresh the views 300 ms after the last change.
+- Reuse directory scans and capability summaries when expanding the Capabilities and Effective Files trees.
+- Reduce repeated discovery, Git queries and settings writes during repository rescans.
+- Group related metadata file notifications and refresh only the affected tree when its display mode changes.
+
+### Maintenance
+
+- Use the Chromium version bundled with VS Code when setting up ChromeDriver for GUI tests.
+- Update the workspace lockfile for fast-uri, js-yaml and undici.
+
 ## 0.4.10
 
 ### Fixed
