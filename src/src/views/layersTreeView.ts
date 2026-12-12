@@ -857,6 +857,12 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
     private readonly _parentMap = new WeakMap<LayerTreeItem, LayerTreeItem | undefined>();
     private readonly parsedMetadataByPath = new Map<string, ParsedMetadata | null>();
     private readonly directoryManifestByPath = new Map<string, DirectoryManifestMetadata | null>();
+    // VS Code requests every expanded branch separately. Share the underlying data
+    // until refresh, but build fresh tree items with their own parent and search state.
+    private projectedConfig: ExtensionState['config'];
+    private layerEntries?: LayerEntry[];
+    private readonly summariesByLayer = new Map<number, ArtifactSummary>();
+    private readonly activeTypesByLayer = new Map<number, Set<CapabilityArtifactType>>();
     private readonly pendingRepoCheckboxStates = new Map<string, PendingCheckboxValue>();
     private readonly pendingLayerCheckboxStates = new Map<string, PendingCheckboxValue>();
     private readonly pendingBranchCheckboxStates = new Map<string, PendingCheckboxValue>();
@@ -870,18 +876,21 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
             readManagedViewsState(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath)
                 .layersViewMode,
     ) {
-        state.onDidChange.event(() => {
-            this.directoryManifestByPath.clear();
-            this._onDidChangeTreeData.fire(undefined);
-        });
+        state.onDidChange.event(() => this.refresh());
     }
 
     refresh(): void {
+        this.projectedConfig = undefined;
+        this.layerEntries = undefined;
+        this.summariesByLayer.clear();
+        this.activeTypesByLayer.clear();
+        this.parsedMetadataByPath.clear();
         this.directoryManifestByPath.clear();
         this._onDidChangeTreeData.fire(undefined);
     }
 
     setPendingCapabilityCheckboxState(state: PendingCapabilityCheckboxState): void {
+        this.layerEntries = undefined;
         const pending: PendingCheckboxValue = {
             checked: state.checked,
             sequence: ++this.pendingCheckboxSequence,
@@ -937,7 +946,9 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                 this.pendingBranchCheckboxStates.delete(key);
             }
         }
-        this._onDidChangeTreeData.fire(undefined);
+        // Deferred checkbox commands replace the persisted config before the next
+        // full state notification. Rebuild against it when the pending intent clears.
+        this.refresh();
     }
 
     setSearchQuery(value: string | undefined): void {
@@ -1537,6 +1548,10 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
     }
 
     private getProjectedConfig(): ExtensionState['config'] {
+        return (this.projectedConfig ??= this.buildProjectedConfig());
+    }
+
+    private buildProjectedConfig(): ExtensionState['config'] {
         const config = this.state.config;
         if (!config) {
             return undefined;
@@ -1584,7 +1599,18 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
         return fallback;
     }
 
-    private getLayerEntries(): LayerEntry[] {
+    private hasAvailableContent(repoId: string, layerPath: string): boolean {
+        const cache = this.state.treeSummaryCache;
+        return (
+            !cache ||
+            cache.availableRecords.some(
+                (record) =>
+                    record.repoId === repoId && pathStartsWith(record.repoRelativePath, layerPath),
+            )
+        );
+    }
+
+    private buildLayerEntries(): LayerEntry[] {
         const config = this.getProjectedConfig();
         if (!config) {
             return [];
@@ -1625,15 +1651,7 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                 if (isReservedArtifactContainerLayerPath(normalizedPath)) {
                     return acc;
                 }
-                const summary = this.state.treeSummaryCache
-                    ? this.summarizePath(ls.repoId, normalizedPath)
-                    : undefined;
-                const hasRenderableContent =
-                    capability !== undefined ||
-                    !this.state.treeSummaryCache ||
-                    (summary?.totalAvailable ?? 0) > 0;
-
-                if (!hasRenderableContent) {
+                if (!capability && !this.hasAvailableContent(ls.repoId, normalizedPath)) {
                     return acc;
                 }
 
@@ -1670,15 +1688,7 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                 if (isReservedArtifactContainerLayerPath(normalizedPath)) {
                     return acc;
                 }
-                const summary = this.state.treeSummaryCache
-                    ? this.summarizePath('primary', normalizedPath)
-                    : undefined;
-                const hasRenderableContent =
-                    capability !== undefined ||
-                    !this.state.treeSummaryCache ||
-                    (summary?.totalAvailable ?? 0) > 0;
-
-                if (!hasRenderableContent) {
+                if (!capability && !this.hasAvailableContent('primary', normalizedPath)) {
                     return acc;
                 }
 
@@ -1798,8 +1808,20 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
         return summarizeLayerPrefix(this.state.treeSummaryCache, repoId ?? 'primary', layerPath);
     }
 
-    private summarizeConcreteLayer(repoId: string | undefined, layerPath: string): ArtifactSummary {
-        return summarizeLayerContents(this.state.treeSummaryCache, repoId ?? 'primary', layerPath);
+    private summarizeConcreteLayer(layerIndex: number): ArtifactSummary {
+        const cached = this.summariesByLayer.get(layerIndex);
+        if (cached) {
+            return cached;
+        }
+        const config = this.getProjectedConfig();
+        const source = config?.layerSources?.[layerIndex];
+        const summary = summarizeLayerContents(
+            this.state.treeSummaryCache,
+            source?.repoId ?? 'primary',
+            source?.path ?? config?.layers?.[layerIndex] ?? '.',
+        );
+        this.summariesByLayer.set(layerIndex, summary);
+        return summary;
     }
 
     private summarizeConcreteLayerInstructionScope(
@@ -2001,7 +2023,7 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                         : this.getDirectoryManifestMetadata(folderSourcePath);
                 const layerSummary =
                     typeof matchingEntry?.layerIndex === 'number'
-                        ? this.summarizeConcreteLayer(itemRepoId ?? 'primary', node.path || '.')
+                        ? this.summarizeConcreteLayer(matchingEntry.layerIndex)
                         : this.summarizePath(itemRepoId ?? 'primary', node.path || '.');
                 const scopeSummary =
                     typeof matchingEntry?.layerIndex === 'number'
@@ -2097,7 +2119,7 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
             if (shouldShowRoot) {
                 const rootSummary =
                     typeof rootEntry.layerIndex === 'number'
-                        ? this.summarizeConcreteLayer(rootRepoId ?? 'primary', '.')
+                        ? this.summarizeConcreteLayer(rootEntry.layerIndex)
                         : this.summarizePath(rootRepoId ?? 'primary', '.');
                 const rootScopeSummary =
                     typeof rootEntry.layerIndex === 'number'
@@ -2147,6 +2169,10 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
      * for a given layer source. Returns an empty set only for unknown layers.
      */
     private getActiveTypesForLayer(layerIndex: number): Set<CapabilityArtifactType> {
+        const cached = this.activeTypesByLayer.get(layerIndex);
+        if (cached) {
+            return cached;
+        }
         const config = this.getProjectedConfig();
         if (!config) {
             return new Set();
@@ -2161,7 +2187,6 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
 
         const layerRepoId = layerSource?.repoId ?? 'primary';
         const layerPath = layerSource?.path ?? singleLayerPath ?? '.';
-        const normalizedLayerPath = normalizeRelativePath(layerPath);
         const layerId = layerSource ? `${layerRepoId}/${layerPath}` : singleLayerPath!;
         const normalizedLayerId = this.normalizeLayerId(layerId);
 
@@ -2174,14 +2199,13 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                 }
             }
         }
-        for (const record of this.state.treeSummaryCache?.availableRecords ?? []) {
-            if (
-                record.repoId === layerRepoId &&
-                matchesLayerContentPath(record.repoRelativePath, normalizedLayerPath)
-            ) {
-                result.add(record.artifactType);
+        const summary = this.summarizeConcreteLayer(layerIndex);
+        for (const type of ARTIFACT_TYPE_ORDER) {
+            if (summary.byType[type].available > 0) {
+                result.add(type);
             }
         }
+        this.activeTypesByLayer.set(layerIndex, result);
         return result;
     }
 
@@ -2248,12 +2272,7 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                   repoMetadata.get('primary')?.name,
               );
         const layerPath = layerSource?.path ?? singleLayerPath;
-        const layerRepoId = layerSource?.repoId ?? repoId ?? 'primary';
-        const layerSummary = summarizeLayerContents(
-            this.state.treeSummaryCache,
-            layerRepoId,
-            layerPath ?? '.',
-        );
+        const layerSummary = this.summarizeConcreteLayer(layerIndex);
         return ARTIFACT_TYPE_ORDER.filter((type) => activeTypes.has(type))
             .map((type) => ({
                 type,
@@ -2283,7 +2302,7 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
             return element ? [] : [new LoadingLayerItem()];
         }
 
-        const entries = this.getLayerEntries();
+        const entries = (this.layerEntries ??= this.buildLayerEntries());
         const projectedConfig = this.getProjectedConfig();
         if (entries.length === 0) {
             return [];
@@ -2323,10 +2342,7 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                             capabilityKeywords: entry.capability?.keywords,
                             capabilityLicense: entry.capability?.license,
                             capabilityExperimental: entry.capability?.experimental,
-                            summary: this.summarizeConcreteLayer(
-                                entry.repoId ?? 'primary',
-                                entry.normalizedPath || '.',
-                            ),
+                            summary: this.summarizeConcreteLayer(entry.layerIndex),
                             scopeSummary: this.summarizeConcreteLayerInstructionScope(
                                 entry.repoId ?? 'primary',
                                 entry.normalizedPath || '.',
@@ -2376,17 +2392,12 @@ export class LayersTreeViewProvider implements vscode.TreeDataProvider<LayerTree
                 const builtInRootLayer =
                     element.repoId === BUILT_IN_CAPABILITY_REPO_ID &&
                     element.layerPath === BUILT_IN_CAPABILITY_LAYER_PATH;
-                const artifactChildren = this.getArtifactTypeChildren(
-                    element.layerIndex,
-                    element.repoId,
-                );
-
-                if (builtInRootLayer) {
-                    return this.trackChildren(artifactChildren, element);
+                if (!builtInRootLayer && folderChildren.length > 0) {
+                    return this.trackChildren(folderChildren, element);
                 }
 
-                return this.trackChildren<LayerTreeItem>(
-                    folderChildren.length > 0 ? folderChildren : artifactChildren,
+                return this.trackChildren(
+                    this.getArtifactTypeChildren(element.layerIndex, element.repoId),
                     element,
                 );
             }

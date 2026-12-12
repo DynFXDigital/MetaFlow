@@ -49,11 +49,12 @@ import { createCapabilityPluginMetadataScheduler } from './capabilityPluginMetad
 import { registerDiagnosticsTool } from './agentTools/diagnosticsTool';
 import { buildDiagnosticsSnapshot } from './diagnostics/diagnosticsSnapshot';
 import { createMetaFlowChatParticipant } from './chat/metaflowParticipant';
+import { createManagedViewModes } from './managedViewModes';
 import { createLayerTreeCheckboxQueue } from './layerTreeCheckboxQueue';
 import { createLayerTreeCheckboxIdleRefreshScheduler } from './layerTreeCheckboxIdleRefresh';
 import { buildNativeContributionContextValues } from './nativeContributions';
 
-type FilesViewMode = 'unified' | 'repoTree';
+type SyncViewModes = ReturnType<typeof createManagedViewModes>['sync'];
 type LayersViewMode = 'flat' | 'tree';
 
 type SearchPreparedTreeProvider<T extends vscode.TreeItem> = {
@@ -123,14 +124,6 @@ function hasInstalledMetaFlowCapability(state: ReturnType<typeof createState>): 
 
 function hasLoadedConfig(state: ReturnType<typeof createState>): boolean {
     return !!state.config;
-}
-
-function syncNativeContributionContext(state: ReturnType<typeof createState>): void {
-    for (const [key, value] of Object.entries(
-        buildNativeContributionContextValues(state.builtInCapability),
-    )) {
-        void vscode.commands.executeCommand('setContext', key, value);
-    }
 }
 
 /**
@@ -244,7 +237,7 @@ async function focusFirstTreeItem<T extends vscode.TreeItem>(
 
 let layersNativeFilterPreviousMode: LayersViewMode | undefined;
 
-async function restoreLayersViewModeAfterFilter(provider: LayersTreeViewProvider): Promise<void> {
+async function restoreLayersViewModeAfterFilter(syncModes: SyncViewModes): Promise<void> {
     const previousMode = layersNativeFilterPreviousMode;
     layersNativeFilterPreviousMode = undefined;
 
@@ -262,23 +255,20 @@ async function restoreLayersViewModeAfterFilter(provider: LayersTreeViewProvider
         return;
     }
 
-    writeManagedViewsState(workspaceRoot, { layersViewMode: previousMode });
-    await vscode.commands.executeCommand('setContext', 'metaflow.layersViewMode', previousMode);
-    provider.refresh();
+    syncModes(writeManagedViewsState(workspaceRoot, { layersViewMode: previousMode }));
 }
 
 async function openLayersTreeFilter<T extends vscode.TreeItem>(
     treeView: vscode.TreeView<T>,
     provider: LayersTreeViewProvider & SearchPreparedTreeProvider<T>,
+    syncModes: SyncViewModes,
 ): Promise<void> {
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (workspaceRoot) {
         const currentMode = readManagedViewsState(workspaceRoot).layersViewMode;
         layersNativeFilterPreviousMode ??= currentMode;
         if (currentMode !== 'flat') {
-            writeManagedViewsState(workspaceRoot, { layersViewMode: 'flat' });
-            await vscode.commands.executeCommand('setContext', 'metaflow.layersViewMode', 'flat');
-            provider.refresh();
+            syncModes(writeManagedViewsState(workspaceRoot, { layersViewMode: 'flat' }));
         }
     }
 
@@ -312,7 +302,7 @@ async function openLayersTreeFilter<T extends vscode.TreeItem>(
     try {
         await vscode.commands.executeCommand('list.find');
     } catch (error: unknown) {
-        await restoreLayersViewModeAfterFilter(provider);
+        await restoreLayersViewModeAfterFilter(syncModes);
         await vscode.commands.executeCommand(
             'setContext',
             'metaflow.layersNativeFilterActive',
@@ -322,7 +312,7 @@ async function openLayersTreeFilter<T extends vscode.TreeItem>(
     }
 }
 
-async function clearLayersTreeFilter(provider: LayersTreeViewProvider): Promise<void> {
+async function clearLayersTreeFilter(syncModes: SyncViewModes): Promise<void> {
     try {
         await vscode.commands.executeCommand('list.closeFind');
     } catch {
@@ -330,7 +320,7 @@ async function clearLayersTreeFilter(provider: LayersTreeViewProvider): Promise<
     }
 
     try {
-        await restoreLayersViewModeAfterFilter(provider);
+        await restoreLayersViewModeAfterFilter(syncModes);
     } finally {
         await vscode.commands.executeCommand(
             'setContext',
@@ -380,7 +370,23 @@ export function activate(context: vscode.ExtensionContext): void {
         diagnosticCollection,
         capabilityDetailsPanel,
     );
-    syncNativeContributionContext(state);
+    const contextValues = new Map<string, boolean>();
+    const syncContext = (): void => {
+        const values = {
+            ...buildNativeContributionContextValues(state.builtInCapability),
+            'metaflow.hasGitBackedRepo': hasGitBackedRepo(state.config),
+            'metaflow.capabilityInstalled': hasInstalledMetaFlowCapability(state),
+            'metaflow.loading': state.isLoading,
+            'metaflow.hasConfig': hasLoadedConfig(state),
+        };
+        for (const [key, value] of Object.entries(values)) {
+            if (contextValues.get(key) !== value) {
+                contextValues.set(key, value);
+                void vscode.commands.executeCommand('setContext', key, value);
+            }
+        }
+    };
+    syncContext();
 
     registerDiagnosticsTool(
         context,
@@ -408,44 +414,32 @@ export function activate(context: vscode.ExtensionContext): void {
     // Register TreeView providers
     const configTreeViewProvider = new ConfigTreeViewProvider(state, diagnosticCollection);
     const profilesTreeViewProvider = new ProfilesTreeViewProvider(state);
-    const layersTreeViewProvider = new LayersTreeViewProvider(state);
-    const filesTreeViewProvider = new FilesTreeViewProvider(state);
-
-    let lastFilesViewMode: FilesViewMode | undefined;
-    let lastLayersViewMode: LayersViewMode | undefined;
-    const syncManagedViewModeContext = (): void => {
-        const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-        const managedViews = readManagedViewsState(workspaceRoot);
-        const filesMode = managedViews.filesViewMode;
-        const layersMode = managedViews.layersViewMode;
-        if (filesMode === lastFilesViewMode && layersMode === lastLayersViewMode) {
-            return;
-        }
-        lastFilesViewMode = filesMode;
-        lastLayersViewMode = layersMode;
-        vscode.commands.executeCommand('setContext', 'metaflow.filesViewMode', filesMode);
-        vscode.commands.executeCommand('setContext', 'metaflow.layersViewMode', layersMode);
-        filesTreeViewProvider.refresh();
-        layersTreeViewProvider.refresh();
-    };
-
+    const viewModes = createManagedViewModes(
+        () => readManagedViewsState(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath),
+        (key, mode) => {
+            void vscode.commands.executeCommand('setContext', 'metaflow.' + key, mode);
+            if (key === 'filesViewMode') {
+                filesTreeViewProvider.refresh();
+            } else {
+                layersTreeViewProvider.refresh();
+            }
+        },
+    );
+    const layersTreeViewProvider = new LayersTreeViewProvider(
+        state,
+        () => viewModes.current.layersViewMode,
+    );
+    const filesTreeViewProvider = new FilesTreeViewProvider(
+        state,
+        () => viewModes.current.filesViewMode,
+    );
     context.subscriptions.push(
-        vscode.commands.registerCommand(
-            'metaflow.refreshManagedViewModeContext',
-            syncManagedViewModeContext,
+        viewModes,
+        vscode.commands.registerCommand('metaflow.refreshManagedViewModeContext', () =>
+            viewModes.sync(),
         ),
     );
-
-    syncManagedViewModeContext();
-    vscode.commands.executeCommand('setContext', 'metaflow.hasGitBackedRepo', false);
-    vscode.commands.executeCommand(
-        'setContext',
-        'metaflow.capabilityInstalled',
-        hasInstalledMetaFlowCapability(state),
-    );
-    vscode.commands.executeCommand('setContext', 'metaflow.loading', state.isLoading);
-    vscode.commands.executeCommand('setContext', 'metaflow.hasConfig', hasLoadedConfig(state));
-
+    viewModes.sync();
     const configTreeView = vscode.window.createTreeView('metaflow-config', {
         treeDataProvider: configTreeViewProvider,
         manageCheckboxStateManually: true,
@@ -508,10 +502,10 @@ export function activate(context: vscode.ExtensionContext): void {
             await revealAll(filesTreeView, filesTreeViewProvider);
         }),
         vscode.commands.registerCommand('metaflow.openLayersFilter', async () => {
-            await openLayersTreeFilter(layersTreeView, layersTreeViewProvider);
+            await openLayersTreeFilter(layersTreeView, layersTreeViewProvider, viewModes.sync);
         }),
         vscode.commands.registerCommand('metaflow.clearLayersFilter', async () => {
-            await clearLayersTreeFilter(layersTreeViewProvider);
+            await clearLayersTreeFilter(viewModes.sync);
         }),
         vscode.commands.registerCommand('metaflow.openFilesFilter', async () => {
             await openTreeViewFilter('metaflow-files', filesTreeView, filesTreeViewProvider);
@@ -621,135 +615,112 @@ export function activate(context: vscode.ExtensionContext): void {
 
     context.subscriptions.push(
         state.onDidChange.event(() => {
-            syncNativeContributionContext(state);
-            vscode.commands.executeCommand(
-                'setContext',
-                'metaflow.hasGitBackedRepo',
-                hasGitBackedRepo(state.config),
-            );
-            vscode.commands.executeCommand(
-                'setContext',
-                'metaflow.capabilityInstalled',
-                hasInstalledMetaFlowCapability(state),
-            );
-            vscode.commands.executeCommand('setContext', 'metaflow.loading', state.isLoading);
-            vscode.commands.executeCommand(
-                'setContext',
-                'metaflow.hasConfig',
-                hasLoadedConfig(state),
-            );
-
-            syncCapabilityPluginMetadataScheduler();
-            syncCapabilityDetailsPanel();
-        }),
-        configTreeView.onDidChangeCheckboxState(async (e) => {
-            for (const [item, checkboxState] of e.items) {
-                const repoId = (item as { repoId?: unknown }).repoId;
-                const contextValue = (item as { contextValue?: unknown }).contextValue;
-                if (
-                    (checkboxState === vscode.TreeItemCheckboxState.Checked ||
-                        checkboxState === vscode.TreeItemCheckboxState.Unchecked) &&
-                    typeof repoId === 'string' &&
-                    (contextValue === 'configRepoSourceRescannable' ||
-                        contextValue === 'configRepoSourceLocalGit' ||
-                        contextValue === 'configRepoSourceBuiltin' ||
-                        contextValue === 'configRepoSourceGit' ||
-                        contextValue === 'configRepoSourceGitBehind' ||
-                        contextValue === 'configRepoSourceGitAhead')
-                ) {
-                    await vscode.commands.executeCommand('metaflow.toggleRepoSource', {
-                        repoId,
-                        checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
-                    });
-                }
+            syncContext();
+            if (!state.isLoading) {
+                syncCapabilityPluginMetadataScheduler();
             }
+            syncCapabilityDetailsPanel();
         }),
     );
 
-    context.subscriptions.push(
-        layersTreeView.onDidChangeCheckboxState((e) => {
-            let queuedMutation = false;
-            for (const [item, checkboxState] of e.items) {
-                if (
-                    checkboxState !== vscode.TreeItemCheckboxState.Checked &&
-                    checkboxState !== vscode.TreeItemCheckboxState.Unchecked
-                ) {
-                    continue;
-                }
-                const contextValue = (item as { contextValue?: unknown }).contextValue;
-                const layerIndex = (item as { layerIndex?: unknown }).layerIndex;
-                const repoId = extractRepoId(item);
-                const layerPath = extractLayerPath(item);
+    // Both trees can edit the same repo. Serialize those writes together and
+    // reconcile the overlay once after the last click in either tree.
+    const onCheckboxChange = (e: vscode.TreeCheckboxChangeEvent<vscode.TreeItem>): void => {
+        let queuedMutation = false;
+        for (const [item, checkboxState] of e.items) {
+            if (
+                checkboxState !== vscode.TreeItemCheckboxState.Checked &&
+                checkboxState !== vscode.TreeItemCheckboxState.Unchecked
+            ) {
+                continue;
+            }
+            const contextValue = (item as { contextValue?: unknown }).contextValue;
+            const layerIndex = (item as { layerIndex?: unknown }).layerIndex;
+            const repoId = extractRepoId(item);
+            const layerPath = extractLayerPath(item);
 
-                if (contextValue === 'layerRepo' && typeof repoId === 'string') {
-                    queuedMutation = true;
-                    layersTreeViewProvider.setPendingCapabilityCheckboxState({
-                        kind: 'repo',
-                        repoId,
-                        checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
-                    });
-                    void layerTreeCheckboxQueue.enqueueMutation(async () => {
-                        await vscode.commands.executeCommand('metaflow.toggleRepoSource', {
-                            repoId,
-                            checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
-                            deferRefresh: true,
-                        });
-                    });
-                    continue;
-                }
-
-                if (contextValue === 'layerFolder' && typeof layerPath === 'string') {
-                    queuedMutation = true;
-                    layersTreeViewProvider.setPendingCapabilityCheckboxState({
-                        kind: 'branch',
-                        repoId,
-                        layerPath,
-                        checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
-                    });
-                    void layerTreeCheckboxQueue.enqueueMutation(async () => {
-                        await vscode.commands.executeCommand('metaflow.toggleLayerBranch', {
-                            repoId,
-                            layerPath,
-                            checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
-                            deferRefresh: true,
-                        });
-                    });
-                    continue;
-                }
-
-                if (
-                    contextValue !== 'layer' ||
-                    (typeof layerIndex !== 'number' && typeof layerPath !== 'string')
-                ) {
-                    continue;
-                }
-
+            if (
+                typeof repoId === 'string' &&
+                (contextValue === 'layerRepo' ||
+                    contextValue === 'configRepoSourceRescannable' ||
+                    contextValue === 'configRepoSourceLocalGit' ||
+                    contextValue === 'configRepoSourceBuiltin' ||
+                    contextValue === 'configRepoSourceGit' ||
+                    contextValue === 'configRepoSourceGitBehind' ||
+                    contextValue === 'configRepoSourceGitAhead')
+            ) {
                 queuedMutation = true;
-                if (typeof layerPath === 'string') {
-                    layersTreeViewProvider.setPendingCapabilityCheckboxState({
-                        kind: 'layer',
-                        repoId,
-                        layerPath,
-                        checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
-                    });
-                }
+                layersTreeViewProvider.setPendingCapabilityCheckboxState({
+                    kind: 'repo',
+                    repoId,
+                    checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
+                });
                 void layerTreeCheckboxQueue.enqueueMutation(async () => {
-                    await vscode.commands.executeCommand('metaflow.toggleLayer', {
-                        layerIndex: typeof layerIndex === 'number' ? layerIndex : undefined,
+                    await vscode.commands.executeCommand('metaflow.toggleRepoSource', {
+                        repoId,
+                        checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
+                        deferRefresh: true,
+                    });
+                });
+                continue;
+            }
+
+            if (contextValue === 'layerFolder' && typeof layerPath === 'string') {
+                queuedMutation = true;
+                layersTreeViewProvider.setPendingCapabilityCheckboxState({
+                    kind: 'branch',
+                    repoId,
+                    layerPath,
+                    checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
+                });
+                void layerTreeCheckboxQueue.enqueueMutation(async () => {
+                    await vscode.commands.executeCommand('metaflow.toggleLayerBranch', {
                         repoId,
                         layerPath,
                         checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
                         deferRefresh: true,
                     });
                 });
+                continue;
             }
 
-            if (queuedMutation) {
-                const pendingCheckboxSequence =
-                    layersTreeViewProvider.getPendingCapabilityCheckboxSequence();
-                layerTreeCheckboxQueue.scheduleSettlement(pendingCheckboxSequence);
+            if (
+                contextValue !== 'layer' ||
+                (typeof layerIndex !== 'number' && typeof layerPath !== 'string')
+            ) {
+                continue;
             }
-        }),
+
+            queuedMutation = true;
+            if (typeof layerPath === 'string') {
+                layersTreeViewProvider.setPendingCapabilityCheckboxState({
+                    kind: 'layer',
+                    repoId,
+                    layerPath,
+                    checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
+                });
+            }
+            void layerTreeCheckboxQueue.enqueueMutation(async () => {
+                await vscode.commands.executeCommand('metaflow.toggleLayer', {
+                    layerIndex: typeof layerIndex === 'number' ? layerIndex : undefined,
+                    repoId,
+                    layerPath,
+                    checked: checkboxState === vscode.TreeItemCheckboxState.Checked,
+                    deferRefresh: true,
+                });
+            });
+        }
+
+        if (queuedMutation) {
+            layerTreeCheckboxIdleRefresh.beginMutation();
+            const pendingCheckboxSequence =
+                layersTreeViewProvider.getPendingCapabilityCheckboxSequence();
+            layerTreeCheckboxQueue.scheduleSettlement(pendingCheckboxSequence);
+        }
+    };
+    context.subscriptions.push(
+        configTreeView.onDidChangeCheckboxState(onCheckboxChange),
+        layersTreeView.onDidChangeCheckboxState(onCheckboxChange),
     );
 
     // Listen for settings changes
@@ -809,9 +780,6 @@ export function activate(context: vscode.ExtensionContext): void {
         const configWatcher = vscode.workspace.createFileSystemWatcher(
             new vscode.RelativePattern(folder, '.metaflow/config.jsonc'),
         );
-        const stateWatcher = vscode.workspace.createFileSystemWatcher(
-            new vscode.RelativePattern(folder, '.metaflow/state.json'),
-        );
 
         const registerWatcher = (watcher: vscode.FileSystemWatcher, label: string) => {
             context.subscriptions.push(
@@ -855,26 +823,19 @@ export function activate(context: vscode.ExtensionContext): void {
         };
 
         registerWatcher(configWatcher, '.metaflow/config.jsonc');
+    }
+
+    // View preferences belong to the first workspace folder. State writes for
+    // sync, catalog and identity updates commonly arrive in one burst.
+    if (workspaceFolders.length) {
+        const stateWatcher = vscode.workspace.createFileSystemWatcher(
+            new vscode.RelativePattern(workspaceFolders[0], '.metaflow/state.json'),
+        );
         context.subscriptions.push(
             stateWatcher,
-            stateWatcher.onDidCreate(() => {
-                logInfo(
-                    'Managed state created (.metaflow/state.json); refreshing view mode contexts.',
-                );
-                syncManagedViewModeContext();
-            }),
-            stateWatcher.onDidChange(() => {
-                logInfo(
-                    'Managed state changed (.metaflow/state.json); refreshing view mode contexts.',
-                );
-                syncManagedViewModeContext();
-            }),
-            stateWatcher.onDidDelete(() => {
-                logInfo(
-                    'Managed state deleted (.metaflow/state.json); restoring default view modes.',
-                );
-                syncManagedViewModeContext();
-            }),
+            stateWatcher.onDidCreate(viewModes.schedule),
+            stateWatcher.onDidChange(viewModes.schedule),
+            stateWatcher.onDidDelete(viewModes.schedule),
         );
     }
 

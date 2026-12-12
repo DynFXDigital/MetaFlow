@@ -188,13 +188,9 @@ function resolveLayerContent(
     const agentPluginCompatibilityInspection =
         capability?.agentPluginManifest?.compatibilityInspection ??
         (hasFileSystemEntry(pluginJsonPath) ? inspectAgentPluginPackage(layerAbsPath) : undefined);
-    const files = walkDirectory(layerAbsPath, layerAbsPath);
-    const agentMetadataFiles = walkDirectory(
-        layerAbsPath,
-        layerAbsPath,
-        new Set<string>(),
-        isKnownAgentMetadataPath,
-    );
+    const files: LayerFile[] = [];
+    const agentMetadataFiles: LayerFile[] = [];
+    walkDirectory(layerAbsPath, layerAbsPath, files, agentMetadataFiles);
     return {
         layerId,
         ...(repoId !== undefined ? { repoId } : {}),
@@ -311,24 +307,23 @@ function resolveMultiRepoLayers(
 }
 
 /**
- * Recursively walk a directory and collect all files (relative to layerRoot).
+ * Collect overlay artifacts and the broader audit inventory in one traversal.
  */
 function walkDirectory(
     dirPath: string,
     layerRoot: string,
+    files: LayerFile[],
+    agentMetadataFiles: LayerFile[],
     visitedDirectories = new Set<string>(),
-    includeFile: (relativePath: string) => boolean = isKnownArtifactPath,
-): LayerFile[] {
-    const files: LayerFile[] = [];
-
+): void {
     if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) {
-        return files;
+        return;
     }
 
     const canonicalDir = getCanonicalDirectoryKey(dirPath);
     if (canonicalDir) {
         if (visitedDirectories.has(canonicalDir)) {
-            return files;
+            return;
         }
         visitedDirectories.add(canonicalDir);
     }
@@ -337,27 +332,27 @@ function walkDirectory(
     try {
         entries = fs.readdirSync(dirPath, { withFileTypes: true });
     } catch {
-        return files;
+        return;
     }
 
     for (const entry of entries) {
         const fullPath = path.join(dirPath, entry.name);
         const entryKind = getEntryKind(entry, fullPath);
         if (entryKind === 'directory') {
-            files.push(...walkDirectory(fullPath, layerRoot, visitedDirectories, includeFile));
+            walkDirectory(fullPath, layerRoot, files, agentMetadataFiles, visitedDirectories);
         } else if (entryKind === 'file') {
             const relativePath = normalizeLayerRelativePath(path.relative(layerRoot, fullPath));
-            if (!includeFile(relativePath)) {
+            if (isKnownArtifactPath(relativePath)) {
+                files.push({ relativePath, absolutePath: fullPath });
+            } else if (
+                !AGENT_PLUGIN_PACKAGE_ROOT_FILES.has(relativePath) &&
+                agentPluginExtensionNamespaceForPath(relativePath) === undefined
+            ) {
                 continue;
             }
-            files.push({
-                relativePath,
-                absolutePath: fullPath,
-            });
+            agentMetadataFiles.push({ relativePath, absolutePath: fullPath });
         }
     }
-
-    return files;
 }
 
 /**
@@ -396,14 +391,6 @@ function isKnownArtifactPath(relativePath: string): boolean {
 
     const topDir = relativePath.split('/')[0];
     return KNOWN_ARTIFACT_ROOTS.has(topDir);
-}
-
-function isKnownAgentMetadataPath(relativePath: string): boolean {
-    return (
-        AGENT_PLUGIN_PACKAGE_ROOT_FILES.has(relativePath) ||
-        isKnownArtifactPath(relativePath) ||
-        agentPluginExtensionNamespaceForPath(relativePath) !== undefined
-    );
 }
 
 function isKnownArtifactRootDirectory(directoryName: string): boolean {

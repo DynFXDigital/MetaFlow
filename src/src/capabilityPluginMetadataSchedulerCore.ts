@@ -23,7 +23,7 @@ const KNOWN_CAPABILITY_ARTIFACT_ROOTS = [
 
 function isFile(candidatePath: string): boolean {
     try {
-        return fs.statSync(candidatePath).isFile();
+        return fs.statSync(candidatePath, { throwIfNoEntry: false })?.isFile() ?? false;
     } catch {
         return false;
     }
@@ -31,7 +31,7 @@ function isFile(candidatePath: string): boolean {
 
 function isDirectory(candidatePath: string): boolean {
     try {
-        return fs.statSync(candidatePath).isDirectory();
+        return fs.statSync(candidatePath, { throwIfNoEntry: false })?.isDirectory() ?? false;
     } catch {
         return false;
     }
@@ -71,38 +71,34 @@ function isPathInside(parentPath: string, candidatePath: string): boolean {
     );
 }
 
-export function findNearestCapabilityDirectory(
+function isCapabilityDirectory(directory: string): boolean {
+    return (
+        (isFile(path.join(directory, 'README.md')) && isRecognizedReadmePackageRoot(directory)) ||
+        isFile(path.join(directory, 'CAPABILITY.md'))
+    );
+}
+
+export function findNearestCapabilityDirectories(
     repoRoot: string,
-    changedPath: string,
-): string | undefined {
-    let current = path.dirname(changedPath);
-    try {
-        if (fs.existsSync(changedPath) && fs.statSync(changedPath).isDirectory()) {
-            current = changedPath;
+    changedPaths: Iterable<string>,
+    isCapability = isCapabilityDirectory,
+): string[] {
+    // A previous walk in this batch already collected the nearest package
+    // above any shared ancestor. Recheck from scratch on the next flush.
+    const visited = new Set<string>();
+    const directories: string[] = [];
+    for (const changedPath of changedPaths) {
+        let current = isDirectory(changedPath) ? changedPath : path.dirname(changedPath);
+        while (!visited.has(current) && isPathInside(repoRoot, current)) {
+            visited.add(current);
+            if (isCapability(current)) {
+                directories.push(current);
+                break;
+            }
+            current = path.dirname(current);
         }
-    } catch {
-        current = path.dirname(changedPath);
     }
-
-    while (isPathInside(repoRoot, current)) {
-        const readmePath = path.join(current, 'README.md');
-        if (isFile(readmePath) && isRecognizedReadmePackageRoot(current)) {
-            return current;
-        }
-
-        const legacyManifestPath = path.join(current, 'CAPABILITY.md');
-        if (isFile(legacyManifestPath)) {
-            return current;
-        }
-
-        const parent = path.dirname(current);
-        if (parent === current) {
-            return undefined;
-        }
-        current = parent;
-    }
-
-    return undefined;
+    return directories.sort((left, right) => left.localeCompare(right));
 }
 
 export interface DirtyCapabilityPluginMetadataRepo {
@@ -113,6 +109,7 @@ export interface DirtyCapabilityPluginMetadataRepo {
 
 export interface CapabilityPluginMetadataSchedulerCoreDeps {
     getDelayMs: () => number;
+    isCapabilityDirectory?: (directory: string) => boolean;
     maintainDirtyRepo: (target: DirtyCapabilityPluginMetadataRepo) => Promise<void>;
     logInfo?: (message: string) => void;
     logWarn?: (message: string) => void;
@@ -121,11 +118,8 @@ export interface CapabilityPluginMetadataSchedulerCoreDeps {
 }
 
 export interface CapabilityPluginMetadataSchedulerCore {
-    markDirty: (target: {
-        repoId: string;
-        repoRoot: string;
-        capabilityDirectoryPath?: string;
-    }) => void;
+    markDirty: (target: { repoId: string; repoRoot: string; changedPath: string }) => void;
+    cancel: (repoId: string) => void;
     flush: (repoId: string) => Promise<void>;
     dispose: () => void;
 }
@@ -133,7 +127,7 @@ export interface CapabilityPluginMetadataSchedulerCore {
 interface PendingRepoMaintenance {
     repoId: string;
     repoRoot: string;
-    capabilityDirectoryPaths: Set<string>;
+    changedPaths: Set<string>;
 }
 
 function normalizeDelayMs(value: number): number {
@@ -196,16 +190,16 @@ export function createCapabilityPluginMetadataSchedulerCore(
         pendingByRepoId.delete(repoId);
         runningRepoIds.add(repoId);
 
-        const target: DirtyCapabilityPluginMetadataRepo = {
-            repoId: pending.repoId,
-            repoRoot: pending.repoRoot,
-            capabilityDirectoryPaths: Array.from(pending.capabilityDirectoryPaths).sort(
-                (left, right) => left.localeCompare(right),
-            ),
-        };
-
         try {
-            await deps.maintainDirtyRepo(target);
+            await deps.maintainDirtyRepo({
+                repoId: pending.repoId,
+                repoRoot: pending.repoRoot,
+                capabilityDirectoryPaths: findNearestCapabilityDirectories(
+                    pending.repoRoot,
+                    pending.changedPaths,
+                    deps.isCapabilityDirectory,
+                ),
+            });
         } catch (error: unknown) {
             const message = error instanceof Error ? error.message : String(error);
             deps.logWarn?.(
@@ -221,24 +215,23 @@ export function createCapabilityPluginMetadataSchedulerCore(
     };
 
     return {
-        markDirty: ({ repoId, repoRoot, capabilityDirectoryPath }) => {
+        markDirty: ({ repoId, repoRoot, changedPath }) => {
             if (disposed) {
                 return;
             }
 
-            const pending = pendingByRepoId.get(repoId) ?? {
-                repoId,
-                repoRoot,
-                capabilityDirectoryPaths: new Set<string>(),
-            };
-            pending.repoRoot = repoRoot;
-            if (capabilityDirectoryPath) {
-                pending.capabilityDirectoryPaths.add(capabilityDirectoryPath);
+            let pending = pendingByRepoId.get(repoId);
+            if (!pending || pending.repoRoot !== repoRoot) {
+                pending = { repoId, repoRoot, changedPaths: new Set<string>() };
+                pendingByRepoId.set(repoId, pending);
+                deps.logInfo?.(`Capability plugin metadata marked dirty for ${repoId}.`);
             }
-            pendingByRepoId.set(repoId, pending);
-
-            deps.logInfo?.(`Capability plugin metadata marked dirty for ${repoId}.`);
+            pending.changedPaths.add(changedPath);
             schedule(repoId);
+        },
+        cancel: (repoId) => {
+            clearTimer(repoId);
+            pendingByRepoId.delete(repoId);
         },
         flush,
         dispose: () => {

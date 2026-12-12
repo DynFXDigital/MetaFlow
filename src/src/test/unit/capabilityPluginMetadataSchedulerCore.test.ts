@@ -6,7 +6,7 @@ import {
     CAPABILITY_PLUGIN_METADATA_WATCH_PATTERNS,
     createCapabilityPluginMetadataSchedulerCore,
     DirtyCapabilityPluginMetadataRepo,
-    findNearestCapabilityDirectory,
+    findNearestCapabilityDirectories,
 } from '../../capabilityPluginMetadataSchedulerCore';
 
 suite('Capability plugin metadata scheduler core', () => {
@@ -64,26 +64,20 @@ suite('Capability plugin metadata scheduler core', () => {
             assert.ok(!watchPatterns.includes('**/.github/commands/**'));
             assert.ok(!watchPatterns.includes('**/.github/skills/**'));
             assert.ok(!watchPatterns.includes('**/.github/agents/**'));
-            assert.strictEqual(
-                findNearestCapabilityDirectory(
-                    repoRoot,
+            assert.deepStrictEqual(
+                findNearestCapabilityDirectories(repoRoot, [
                     path.join(readmePackage, 'nested', 'changed.md'),
-                ),
-                readmePackage,
-            );
-            assert.strictEqual(
-                findNearestCapabilityDirectory(
-                    repoRoot,
                     path.join(legacyPackage, 'nested', 'changed.md'),
-                ),
-                legacyPackage,
-            );
-            assert.strictEqual(
-                findNearestCapabilityDirectory(
-                    repoRoot,
                     path.join(ordinaryRepo, 'docs', 'reference', 'note.md'),
-                ),
-                undefined,
+                    readmePackage,
+                ]),
+                [legacyPackage, readmePackage],
+            );
+            assert.deepStrictEqual(
+                findNearestCapabilityDirectories(repoRoot, [
+                    path.join(ordinaryRepo, 'docs', 'reference', 'note.md'),
+                ]),
+                [],
             );
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -111,10 +105,109 @@ suite('Capability plugin metadata scheduler core', () => {
                 'utf-8',
             );
 
-            assert.strictEqual(findNearestCapabilityDirectory(repoRoot, repoRoot), undefined);
+            assert.deepStrictEqual(findNearestCapabilityDirectories(repoRoot, [repoRoot]), []);
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }
+    });
+
+    test('resolves directories and deleted files against the current nearest descriptor', () => {
+        const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'metaflow-directory-'));
+        try {
+            const outer = path.join(repo, 'outer');
+            const inner = path.join(outer, 'skills', 'inner');
+            const deletedFile = path.join(inner, 'skills', 'removed.md');
+            fs.mkdirSync(inner, { recursive: true });
+            fs.writeFileSync(path.join(outer, 'CAPABILITY.md'), '# Outer');
+            fs.writeFileSync(path.join(inner, 'CAPABILITY.md'), '# Inner');
+            assert.deepStrictEqual(findNearestCapabilityDirectories(repo, [inner]), [inner]);
+            assert.deepStrictEqual(findNearestCapabilityDirectories(repo, [deletedFile]), [inner]);
+            fs.unlinkSync(path.join(inner, 'CAPABILITY.md'));
+            assert.deepStrictEqual(findNearestCapabilityDirectories(repo, [deletedFile]), [outer]);
+            fs.unlinkSync(path.join(outer, 'CAPABILITY.md'));
+            // No known target means the caller will rediscover the repository.
+            assert.deepStrictEqual(findNearestCapabilityDirectories(repo, [deletedFile]), []);
+        } finally {
+            fs.rmSync(repo, { recursive: true, force: true });
+        }
+    });
+
+    test('a 500-event burst logs once and probes shared directories once, only at flush', async () => {
+        const repo = { repoId: 'metadata', repoRoot: '/repo' };
+        const probes: string[] = [];
+        const maintained: DirtyCapabilityPluginMetadataRepo[] = [];
+        let logs = 0;
+        const scheduler = createCapabilityPluginMetadataSchedulerCore({
+            getDelayMs: () => 5000,
+            isCapabilityDirectory: (directory) => {
+                probes.push(directory);
+                return directory === '/repo/package';
+            },
+            maintainDirtyRepo: async (target) => {
+                maintained.push(target);
+            },
+            logInfo: () => logs++,
+            setTimeoutFn: () => 1,
+            clearTimeoutFn: () => {},
+        });
+
+        for (let i = 0; i < 500; i++) {
+            scheduler.markDirty({ ...repo, changedPath: `/repo/package/skills/docs/${i % 50}.md` });
+        }
+        assert.strictEqual(logs, 1);
+        assert.deepStrictEqual(probes, []);
+        await scheduler.flush(repo.repoId);
+        assert.deepStrictEqual(probes, [
+            '/repo/package/skills/docs',
+            '/repo/package/skills',
+            '/repo/package',
+        ]);
+        assert.deepStrictEqual(maintained, [
+            { ...repo, capabilityDirectoryPaths: ['/repo/package'] },
+        ]);
+
+        scheduler.markDirty({ ...repo, changedPath: '/repo/package/skills/docs/0.md' });
+        await scheduler.flush(repo.repoId);
+        assert.strictEqual(logs, 2);
+        assert.strictEqual(probes.length, 6);
+        scheduler.dispose();
+    });
+
+    test('removed and replaced repositories discard pending paths and timers', async () => {
+        const maintained: DirtyCapabilityPluginMetadataRepo[] = [];
+        const probes: string[] = [];
+        const cleared: unknown[] = [];
+        const scheduler = createCapabilityPluginMetadataSchedulerCore({
+            getDelayMs: () => 5000,
+            isCapabilityDirectory: (directory) => {
+                probes.push(directory);
+                return true;
+            },
+            maintainDirtyRepo: async (target) => {
+                maintained.push(target);
+            },
+            setTimeoutFn: () => 1,
+            clearTimeoutFn: (handle) => cleared.push(handle),
+        });
+        const old = { repoId: 'metadata', repoRoot: '/old', changedPath: '/old/p/README.md' };
+        scheduler.markDirty(old);
+        scheduler.cancel('metadata');
+        assert.deepStrictEqual(cleared, [1]);
+        await scheduler.flush('metadata');
+        assert.deepStrictEqual(maintained, []);
+
+        scheduler.markDirty(old);
+        scheduler.markDirty({
+            repoId: 'metadata',
+            repoRoot: '/new',
+            changedPath: '/new/p/README.md',
+        });
+        await scheduler.flush('metadata');
+        assert.deepStrictEqual(probes, ['/new/p']);
+        assert.deepStrictEqual(maintained, [
+            { repoId: 'metadata', repoRoot: '/new', capabilityDirectoryPaths: ['/new/p'] },
+        ]);
+        scheduler.dispose();
     });
 
     test('debounces dirty repo maintenance and keeps latest capability set', async () => {
@@ -124,6 +217,7 @@ suite('Capability plugin metadata scheduler core', () => {
 
         const scheduler = createCapabilityPluginMetadataSchedulerCore({
             getDelayMs: () => 5000,
+            isCapabilityDirectory: () => true,
             maintainDirtyRepo: async (target) => {
                 maintained.push(target);
             },
@@ -139,12 +233,12 @@ suite('Capability plugin metadata scheduler core', () => {
         scheduler.markDirty({
             repoId: 'metadata',
             repoRoot: '/repo',
-            capabilityDirectoryPath: '/repo/capabilities/first',
+            changedPath: '/repo/capabilities/first/README.md',
         });
         scheduler.markDirty({
             repoId: 'metadata',
             repoRoot: '/repo',
-            capabilityDirectoryPath: '/repo/capabilities/second',
+            changedPath: '/repo/capabilities/second/README.md',
         });
 
         assert.deepStrictEqual(Array.from(cleared), [0]);
@@ -169,6 +263,7 @@ suite('Capability plugin metadata scheduler core', () => {
 
         const scheduler = createCapabilityPluginMetadataSchedulerCore({
             getDelayMs: () => 5000,
+            isCapabilityDirectory: () => true,
             maintainDirtyRepo: async (target) => {
                 maintained.push(target);
                 if (maintained.length === 1) {
@@ -187,7 +282,7 @@ suite('Capability plugin metadata scheduler core', () => {
         scheduler.markDirty({
             repoId: 'metadata',
             repoRoot: '/repo',
-            capabilityDirectoryPath: '/repo/capabilities/first',
+            changedPath: '/repo/capabilities/first/README.md',
         });
 
         const firstFlush = scheduler.flush('metadata');
@@ -196,7 +291,7 @@ suite('Capability plugin metadata scheduler core', () => {
         scheduler.markDirty({
             repoId: 'metadata',
             repoRoot: '/repo',
-            capabilityDirectoryPath: '/repo/capabilities/second',
+            changedPath: '/repo/capabilities/second/README.md',
         });
 
         assert.strictEqual(maintained.length, 1);

@@ -105,6 +105,33 @@ suite('Layer tree checkbox queue', () => {
         ]);
     });
 
+    test('skips an obsolete settlement queued behind a slow write', async () => {
+        const first = deferred();
+        const second = deferred();
+        const events: string[] = [];
+        const queue = createLayerTreeCheckboxQueue({
+            settle: async () => {
+                events.push('settle');
+            },
+            clearPendingStates: (sequence) => events.push('clear-' + sequence),
+            onSettleError: (error) => {
+                throw error;
+            },
+        });
+        void queue.enqueueMutation(() => first.promise);
+        queue.scheduleSettlement(1);
+        await tick();
+        void queue.enqueueMutation(() => second.promise);
+        queue.scheduleSettlement(2);
+        await tick();
+        first.resolve();
+        await waitFor(() => events.includes('clear-1'));
+        assert.deepStrictEqual(events, ['clear-1']);
+        second.resolve();
+        await waitFor(() => events.includes('clear-2'));
+        assert.deepStrictEqual(events, ['clear-1', 'settle', 'clear-2']);
+    });
+
     test('continues queued work after a mutation rejects', async () => {
         const events: string[] = [];
         const queue = createLayerTreeCheckboxQueue({

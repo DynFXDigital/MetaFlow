@@ -199,6 +199,21 @@ suite('Extension Packaging Regression Guards', () => {
         );
     });
 
+    test('GUI setup reads the bundled Chromium version without confusing other packages', () => {
+        const { chromiumVersion } = require(path.join(
+            EXTENSION_ROOT,
+            'scripts',
+            'get-gui-chromedriver.cjs',
+        )) as { chromiumVersion: (text: string) => string | undefined };
+        assert.strictEqual(
+            chromiumVersion('electron-to-chromium 1.5.0\r\nchromium 142.0.7444.265\r\n'),
+            '142.0.7444.265',
+        );
+        assert.strictEqual(chromiumVersion('chromium version 120.0.1.2 (license)'), '120.0.1.2');
+        assert.strictEqual(chromiumVersion('chromium 142.0.1.invalid'), undefined);
+        assert.strictEqual(chromiumVersion('@playwright/browser-chromium 1.2.3.4'), undefined);
+    });
+
     test('GUI runner opens the test workspace in the initial VS Code process', () => {
         const runnerPath = path.join(EXTENSION_ROOT, 'scripts', 'run-gui-batched.mjs');
         const runnerSource = fs.readFileSync(runnerPath, 'utf-8');

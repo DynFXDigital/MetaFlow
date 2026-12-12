@@ -1,4 +1,7 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import {
     mapPushFailureMessage,
     pushRepository,
@@ -6,6 +9,7 @@ import {
     classifyAheadBehind,
     parseAheadBehindCounts,
     checkRepoSyncStatus,
+    isLocalGitRepositoryRoot,
     GIT_COMMAND_MAX_BUFFER_BYTES,
     GIT_COMMAND_TIMEOUT_MS,
     mapPullFailureMessage,
@@ -42,6 +46,86 @@ function createRunner(steps: Step[]) {
 }
 
 suite('repoSyncStatus helpers', () => {
+    suite('isLocalGitRepositoryRoot', () => {
+        let root: string;
+        const overrides = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR'];
+        const saved = new Map<string, string>();
+
+        setup(() => {
+            root = fs.mkdtempSync(path.join(os.tmpdir(), 'metaflow git-'));
+            for (const key of overrides) {
+                const value = process.env[key];
+                if (value !== undefined) {
+                    saved.set(key, value);
+                    delete process.env[key];
+                }
+            }
+        });
+
+        teardown(() => {
+            for (const key of overrides) {
+                delete process.env[key];
+            }
+            for (const [key, value] of saved) {
+                process.env[key] = value;
+            }
+            saved.clear();
+            fs.rmSync(root, { recursive: true, force: true });
+        });
+
+        test('skips Git for ordinary folders but honors explicit Git paths', async () => {
+            let calls = 0;
+            const runner: GitCommandRunner = async () => {
+                calls++;
+                return { stdout: `true\n${root}\n`, stderr: '' };
+            };
+            assert.strictEqual(await isLocalGitRepositoryRoot(root, runner), false);
+            assert.strictEqual(calls, 0);
+            for (const key of overrides) {
+                process.env[key] = root;
+                assert.strictEqual(await isLocalGitRepositoryRoot(root, runner), true);
+                delete process.env[key];
+            }
+            assert.strictEqual(calls, overrides.length);
+        });
+
+        for (const marker of ['directory', 'file']) {
+            test(`checks a .git ${marker} in one local query`, async () => {
+                const gitPath = path.join(root, '.git');
+                if (marker === 'directory') {
+                    fs.mkdirSync(gitPath);
+                } else {
+                    fs.writeFileSync(gitPath, 'gitdir: ../linked');
+                }
+                const calls: string[][] = [];
+                const top = process.platform === 'win32' ? root.toUpperCase() : root;
+                const result = await isLocalGitRepositoryRoot(root, async (cwd, args) => {
+                    calls.push([cwd, ...args]);
+                    return { stdout: `true\r\n${top}\r\n`, stderr: '' };
+                });
+                assert.strictEqual(result, true);
+                assert.deepStrictEqual(calls, [
+                    [root, 'rev-parse', '--is-inside-work-tree', '--show-toplevel'],
+                ]);
+            });
+        }
+
+        test('rejects nested folders, bare repositories, malformed output and Git failures', async () => {
+            fs.mkdirSync(path.join(root, '.git'));
+            for (const stdout of [`true\n${path.dirname(root)}`, `false\n${root}`, 'true']) {
+                const result = await isLocalGitRepositoryRoot(root, async () => ({
+                    stdout,
+                    stderr: '',
+                }));
+                assert.strictEqual(result, false);
+            }
+            const failed = await isLocalGitRepositoryRoot(root, async () => {
+                throw new Error('Git unavailable');
+            });
+            assert.strictEqual(failed, false);
+        });
+    });
+
     test('exports explicit git execution limits', () => {
         assert.strictEqual(GIT_COMMAND_TIMEOUT_MS, 20000);
         assert.strictEqual(GIT_COMMAND_MAX_BUFFER_BYTES, 1024 * 1024);

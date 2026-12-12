@@ -73,10 +73,12 @@ function parseTimeoutMs(value, fallbackMs) {
 const setupTimeoutMs = parseTimeoutMs(process.env.GUI_SETUP_TIMEOUT_MS, 10 * 60 * 1_000);
 const batchTimeoutMs = parseTimeoutMs(process.env.GUI_BATCH_TIMEOUT_MS, 10 * 60 * 1_000);
 
-function runExtest(args, label, timeoutMs) {
-    console.log(`\n>>> extest ${args[0]} ${label ?? ''}`.trimEnd());
+function runExtest(args, label, timeoutMs, cli = extestCli) {
+    console.log(
+        `\n>>> extest ${cli === extestCli ? args[0] : path.basename(cli)} ${label ?? ''}`.trimEnd(),
+    );
     const startedAt = Date.now();
-    const res = spawnSync(process.execPath, [extestCli, ...args], {
+    const res = spawnSync(process.execPath, [cli, ...args], {
         cwd: srcRoot,
         encoding: 'utf-8',
         stdio: ['inherit', 'pipe', 'pipe'],
@@ -114,13 +116,14 @@ function runExtest(args, label, timeoutMs) {
 const setupSteps = [
     [['get-vscode', '-s', STORAGE, '-c', codeVersion], `download VS Code ${codeVersion}`],
     [
-        ['get-chromedriver', '-s', STORAGE, '-c', codeVersion],
+        [STORAGE, codeVersion],
         `download chromedriver for VS Code ${codeVersion}`,
+        path.join(here, 'get-gui-chromedriver.cjs'),
     ],
     [['install-vsix', '-s', STORAGE, '-e', EXTENSIONS, '-f', VSIX], 'install VSIX'],
 ];
-for (const [args, label] of setupSteps) {
-    const { status, timedOut } = runExtest(args, label, setupTimeoutMs);
+for (const [args, label, cli] of setupSteps) {
+    const { status, timedOut } = runExtest(args, label, setupTimeoutMs, cli);
     if (status !== 0) {
         console.error(`\nSetup step ${timedOut ? 'timed out' : 'failed'} (${label}). Aborting.`);
         process.exit(1);

@@ -102,6 +102,7 @@ type LayersTreeViewModule = {
         },
         modeResolver?: () => string,
     ) => {
+        refresh(): void;
         getChildren(element?: MockLayerTreeItem): MockLayerTreeItem[];
         getExpandAllStrategy(): string;
         getSearchQuery(): string | undefined;
@@ -121,7 +122,8 @@ type LayersTreeViewModule = {
     };
 };
 
-function loadLayersTreeView(): LayersTreeViewModule {
+function loadLayersTreeView(discoverLayersInRepo?: () => string[]): LayersTreeViewModule {
+    const targetPath = require.resolve('../../views/layersTreeView');
     const moduleInternals = require('module') as {
         _load: (request: string, parent: NodeModule | null, isMain: boolean) => unknown;
     };
@@ -134,10 +136,17 @@ function loadLayersTreeView(): LayersTreeViewModule {
         if (request === 'vscode') {
             return mockVscode;
         }
+        if (
+            request === '@metaflow/engine' &&
+            parent?.filename === targetPath &&
+            discoverLayersInRepo
+        ) {
+            const engine = originalLoad.call(this, request, parent, isMain) as object;
+            return { ...engine, discoverLayersInRepo };
+        }
         return originalLoad.call(this, request, parent, isMain);
     };
 
-    const targetPath = require.resolve('../../views/layersTreeView');
     delete require.cache[targetPath];
 
     try {
@@ -346,6 +355,61 @@ const ALL_TYPES_FILES = [
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 suite('LayersTreeView – artifact-type children', () => {
+    test('expanded branches share built-in discovery until the next refresh', () => {
+        let walks = 0;
+        const { LayersTreeViewProvider } = loadLayersTreeView(() => {
+            walks++;
+            return ['.'];
+        });
+        const state = makeState(makeMultiRepoConfig());
+        state.treeSummaryCache = {
+            ...makeEmptyTreeSummaryCache(),
+            availableRecords: [
+                {
+                    repoId: 'repo1',
+                    artifactType: 'prompts',
+                    repoRelativePath: '.github/prompts/a.md',
+                    displayPath: 'prompts/a.md',
+                    artifactPath: 'a.md',
+                },
+            ],
+        };
+        state.builtInCapability.enabled = true;
+        state.builtInCapability.sourceRoot = '/bundled';
+        const provider = new LayersTreeViewProvider(state, () => 'tree');
+        const [repo] = provider.getChildren();
+        const [layer] = provider.getChildren(repo);
+        assert.deepStrictEqual(
+            provider.getChildren(layer).map((row) => row.label),
+            ['prompts'],
+        );
+        assert.strictEqual(walks, 1);
+
+        provider.setPendingCapabilityCheckboxState({
+            kind: 'layer',
+            repoId: 'repo1',
+            layerPath: '.',
+            checked: false,
+        });
+        assert.strictEqual(provider.getChildren(repo)[0].checkboxState, 0);
+        assert.strictEqual(walks, 1, 'a pending click only changes the enabled state');
+        state.config = makeMultiRepoConfig({ enabled: false });
+        provider.clearPendingCapabilityCheckboxStates();
+        assert.strictEqual(provider.getChildren(repo)[0].checkboxState, 0);
+
+        state.treeSummaryCache = undefined;
+        state.effectiveFiles = [makeEffectiveFile('agents/b.md')];
+        state.config = makeMultiRepoConfig({ enabled: true });
+        provider.refresh();
+        const [updatedLayer] = provider.getChildren(repo);
+        assert.strictEqual(updatedLayer.checkboxState, 1);
+        assert.deepStrictEqual(
+            provider.getChildren(updatedLayer).map((row) => row.label),
+            ['agents'],
+        );
+        assert.strictEqual(walks, 3, 'settlement and explicit refresh each rebuild once');
+    });
+
     test('LTV-AT-01: tree mode – leaf LayerItem has Collapsed state (hasChildren=true)', () => {
         const { LayersTreeViewProvider } = loadLayersTreeView();
         const config = makeMultiRepoConfig();
