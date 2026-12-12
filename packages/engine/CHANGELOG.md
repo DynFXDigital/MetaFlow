@@ -1,5 +1,11 @@
 # @metaflow/engine
 
+## 0.4.11
+
+### Patch Changes
+
+- 0d2226c: Speed up plugin selection, expanded tree views and repository rescans. Batch rapid checkbox and file changes, avoid redundant settings writes, and reuse layer data within each refresh.
+
 ## 0.4.10
 
 ### Patch Changes
