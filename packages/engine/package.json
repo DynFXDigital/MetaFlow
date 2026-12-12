@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "jsonc-parser": "^3.3.1",
-    "minimatch": "^10.2.5",
+    "minimatch": "^11.0.9",
     "yaml": "^2.8.1"
   },
   "devDependencies": {

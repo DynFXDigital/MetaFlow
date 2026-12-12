@@ -1105,7 +1105,7 @@
     "@metaflow/engine": "file:../packages/engine",
     "flatted": "^3.4.3",
     "jsonc-parser": "^3.3.1",
-    "markdown-it": "^14.3.0"
+    "markdown-it": "^14.3.3"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.1.2",
@@ -1120,7 +1120,7 @@
     "esbuild": "^0.28.1",
     "eslint": "^10.8.0",
     "glob": "^13.0.6",
-    "minimatch": "^10.2.5",
+    "minimatch": "^11.0.9",
     "mocha": "^12.0.2",
     "vscode-extension-tester": "^8.23.0"
   }
