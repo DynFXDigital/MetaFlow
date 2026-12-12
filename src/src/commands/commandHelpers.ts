@@ -17,6 +17,8 @@ import type {
 } from '@metaflow/engine';
 
 export interface RefreshCommandOptions {
+    /** Recompute selection-dependent state using the existing repository catalog. */
+    selectionOnly?: boolean;
     skipAutoApply?: boolean;
     skipBuiltInAutoApply?: boolean;
     skipConfigMaintenance?: boolean;
@@ -529,6 +531,7 @@ export function extractRefreshCommandOptions(arg: unknown): RefreshCommandOption
         return {};
     }
 
+    const selectionOnly = (arg as { selectionOnly?: unknown }).selectionOnly;
     const skipAutoApply = (arg as { skipAutoApply?: unknown }).skipAutoApply;
     const skipBuiltInAutoApply = (arg as { skipBuiltInAutoApply?: unknown }).skipBuiltInAutoApply;
     const skipConfigMaintenance = (arg as { skipConfigMaintenance?: unknown })
@@ -543,6 +546,7 @@ export function extractRefreshCommandOptions(arg: unknown): RefreshCommandOption
     const forceDiscovery = (arg as { forceDiscovery?: unknown }).forceDiscovery;
     const forceDiscoveryRepoId = (arg as { forceDiscoveryRepoId?: unknown }).forceDiscoveryRepoId;
     return {
+        selectionOnly: selectionOnly === true,
         skipAutoApply: typeof skipAutoApply === 'boolean' ? skipAutoApply : undefined,
         skipBuiltInAutoApply:
             typeof skipBuiltInAutoApply === 'boolean' ? skipBuiltInAutoApply : undefined,
@@ -789,8 +793,13 @@ export function writeManagedViewsState(
         ),
     };
 
-    managedState.views = nextViews;
-    saveManagedState(workspaceRoot, managedState);
+    if (
+        managedState.views?.filesViewMode !== nextViews.filesViewMode ||
+        managedState.views?.layersViewMode !== nextViews.layersViewMode
+    ) {
+        managedState.views = nextViews;
+        saveManagedState(workspaceRoot, managedState);
+    }
     return nextViews;
 }
 

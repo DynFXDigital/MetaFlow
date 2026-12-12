@@ -15,7 +15,6 @@ import {
     CAPABILITY_PLUGIN_METADATA_WATCH_PATTERNS,
     createCapabilityPluginMetadataSchedulerCore,
     DirtyCapabilityPluginMetadataRepo,
-    findNearestCapabilityDirectory,
 } from './capabilityPluginMetadataSchedulerCore';
 import { BUILT_IN_CAPABILITY_REPO_ID } from './builtInCapability';
 import { logInfo, logWarn } from './views/outputChannel';
@@ -113,11 +112,11 @@ export function createCapabilityPluginMetadataScheduler(
     workspaceRoot: string,
 ): vscode.Disposable & { sync(): void } {
     const watchedRepos = new Map<string, WatchedRepo>();
-    let core: ReturnType<typeof createCapabilityPluginMetadataSchedulerCore>;
+    let delayMs = getAutoMaintainDelayMs();
 
     const maintainDirtyRepo = async (target: DirtyCapabilityPluginMetadataRepo): Promise<void> => {
         const watched = watchedRepos.get(target.repoId);
-        if (!watched) {
+        if (!watched || watched.repoRoot !== target.repoRoot) {
             return;
         }
 
@@ -169,8 +168,8 @@ export function createCapabilityPluginMetadataScheduler(
         }
     };
 
-    core = createCapabilityPluginMetadataSchedulerCore({
-        getDelayMs: getAutoMaintainDelayMs,
+    const core = createCapabilityPluginMetadataSchedulerCore({
+        getDelayMs: () => delayMs,
         maintainDirtyRepo,
         logInfo,
         logWarn,
@@ -184,6 +183,7 @@ export function createCapabilityPluginMetadataScheduler(
             return;
         }
 
+        core.cancel(repoId);
         for (const disposable of watched.disposables) {
             disposable.dispose();
         }
@@ -191,13 +191,14 @@ export function createCapabilityPluginMetadataScheduler(
     };
 
     const markDirty = (repo: WatchedRepo, uri: vscode.Uri): void => {
-        const changedPath = uri.fsPath;
-        const capabilityDirectoryPath = findNearestCapabilityDirectory(repo.repoRoot, changedPath);
+        if (watchedRepos.get(repo.repoId) !== repo) {
+            return;
+        }
         state.capabilityPluginMetadataDirtyVersion += 1;
         core.markDirty({
             repoId: repo.repoId,
             repoRoot: repo.repoRoot,
-            capabilityDirectoryPath,
+            changedPath: uri.fsPath,
         });
     };
 
@@ -245,9 +246,8 @@ export function createCapabilityPluginMetadataScheduler(
             nextRepoIds.add(repo.id);
             const excludePatterns = repo.discover?.exclude ?? [];
             const existing = watchedRepos.get(repo.id);
-            const excludeKey = excludePatterns.join('\n');
-            const existingExcludeKey = existing?.excludePatterns.join('\n');
-            if (existing && existing.repoRoot === repoRoot && existingExcludeKey === excludeKey) {
+            if (existing?.repoRoot === repoRoot) {
+                existing.excludePatterns = excludePatterns;
                 continue;
             }
 
@@ -263,10 +263,10 @@ export function createCapabilityPluginMetadataScheduler(
     };
 
     const configurationSubscription = vscode.workspace.onDidChangeConfiguration((event) => {
-        if (
-            event.affectsConfiguration(`metaflow.${AUTO_MAINTAIN_SETTING_KEY}`) ||
-            event.affectsConfiguration(`metaflow.${AUTO_MAINTAIN_DELAY_SETTING_KEY}`)
-        ) {
+        if (event.affectsConfiguration(`metaflow.${AUTO_MAINTAIN_DELAY_SETTING_KEY}`)) {
+            delayMs = getAutoMaintainDelayMs();
+        }
+        if (event.affectsConfiguration(`metaflow.${AUTO_MAINTAIN_SETTING_KEY}`)) {
             sync();
         }
     });

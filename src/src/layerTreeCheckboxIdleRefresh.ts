@@ -1,15 +1,18 @@
-export const LAYER_TREE_CHECKBOX_REFRESH_IDLE_MS = 3000;
+export const LAYER_TREE_CHECKBOX_REFRESH_IDLE_MS = 300;
 
-export const LAYER_TREE_CHECKBOX_IDLE_REFRESH_OPTIONS = {
+export const SELECTION_REFRESH_OPTIONS = {
+    selectionOnly: true,
     skipRepoSync: true,
     skipConfigMaintenance: true,
-    preferStateConfig: true,
     skipLoadingState: true,
+} as const;
+
+export const LAYER_TREE_CHECKBOX_IDLE_REFRESH_OPTIONS = {
+    ...SELECTION_REFRESH_OPTIONS,
     skipStateChangeEvent: true,
 } as const;
 
-export type LayerTreeCheckboxIdleRefreshOptions =
-    typeof LAYER_TREE_CHECKBOX_IDLE_REFRESH_OPTIONS;
+export type LayerTreeCheckboxIdleRefreshOptions = typeof LAYER_TREE_CHECKBOX_IDLE_REFRESH_OPTIONS;
 
 type TimerHandle = unknown;
 
@@ -27,6 +30,7 @@ export interface LayerTreeCheckboxIdleRefreshSchedulerOptions {
 }
 
 export interface LayerTreeCheckboxIdleRefreshScheduler {
+    beginMutation(): void;
     schedule(): void;
     dispose(): void;
 }
@@ -44,6 +48,7 @@ export function createLayerTreeCheckboxIdleRefreshScheduler(
     let refreshTimer: TimerHandle | undefined;
     let refreshRunning = false;
     let refreshRequested = false;
+    let mutationPending = false;
     let disposed = false;
 
     function clearRefreshTimer(): void {
@@ -63,7 +68,7 @@ export function createLayerTreeCheckboxIdleRefreshScheduler(
         refreshRequested = false;
         void Promise.resolve(options.executeRefresh(LAYER_TREE_CHECKBOX_IDLE_REFRESH_OPTIONS))
             .then(() => {
-                if (!disposed) {
+                if (!disposed && !mutationPending && !refreshRequested) {
                     options.fireStateChanged();
                 }
             })
@@ -74,8 +79,10 @@ export function createLayerTreeCheckboxIdleRefreshScheduler(
             })
             .finally(() => {
                 refreshRunning = false;
-                if (!disposed && refreshRequested) {
-                    schedule();
+                // Only wait for the last click's original deadline. If that
+                // timer already expired, the next pass can start immediately.
+                if (!disposed && refreshRequested && refreshTimer === undefined) {
+                    runRefresh();
                 }
             });
     }
@@ -84,12 +91,18 @@ export function createLayerTreeCheckboxIdleRefreshScheduler(
         if (disposed) {
             return;
         }
+        mutationPending = false;
         refreshRequested = true;
         clearRefreshTimer();
         refreshTimer = timers.setTimeout(runRefresh, idleMs);
     }
 
     return {
+        beginMutation: () => {
+            mutationPending = true;
+            refreshRequested = false;
+            clearRefreshTimer();
+        },
         schedule,
         dispose: () => {
             disposed = true;

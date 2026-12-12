@@ -86,7 +86,7 @@ suite('Command handler config update consent', () => {
         const source = readCommandHandlersSource();
         const refreshOptionsBlock = sourceSlice(
             source,
-            'const refreshOptions = extractRefreshCommandOptions(arg);',
+            'const runRefresh = async (',
             'const pendingCapabilityPluginMetadataDirtyVersion',
         );
 
@@ -100,7 +100,7 @@ suite('Command handler config update consent', () => {
         const refreshUpdateBlock = sourceSlice(
             source,
             'const configUpdateDecision: RefreshUpdateDecision = autoAcceptRefreshUpdates',
-            'if (shouldPersistConfig && capabilityRepairPreview) {',
+            'if (shouldPersistConfig && capabilityRepairPreview && pendingRepairCount > 0) {',
         );
         assert.match(
             refreshUpdateBlock,
@@ -130,7 +130,7 @@ suite('Command handler config update consent', () => {
         const source = readCommandHandlersSource();
         const refreshOptionsBlock = sourceSlice(
             source,
-            'const refreshOptions = extractRefreshCommandOptions(arg);',
+            'const runRefresh = async (',
             'const pendingCapabilityPluginMetadataDirtyVersion',
         );
 
@@ -169,7 +169,7 @@ suite('Command handler config update consent', () => {
         const refreshUpdateBlock = sourceSlice(
             source,
             'const configUpdateDecision: RefreshUpdateDecision = autoAcceptRefreshUpdates',
-            'if (shouldPersistConfig && capabilityRepairPreview) {',
+            'if (shouldPersistConfig && capabilityRepairPreview && pendingRepairCount > 0) {',
         );
 
         assert.match(
@@ -210,7 +210,7 @@ suite('Command handler config update consent', () => {
         );
         assert.match(
             source,
-            /if \(shouldAdvanceCapabilityIdentitySnapshot\) \{\s+saveCapabilityIdentitySnapshot\(result\.config, ws\.uri\.fsPath\);/m,
+            /if \(\s*shouldAdvanceCapabilityIdentitySnapshot &&\s*!refreshOptions\.skipConfigMaintenance\s*\) \{\s+saveCapabilityIdentitySnapshot\(\s*result\.config,\s*ws\.uri\.fsPath,/m,
         );
     });
 
@@ -218,7 +218,7 @@ suite('Command handler config update consent', () => {
         const source = readCommandHandlersSource();
         const builtInRepairBlock = sourceSlice(
             source,
-            'const builtInRepairPreview = previewBuiltInCapabilityStateDriftRepair(',
+            'const builtInRepairPreview =',
             'const gitRepos = resolveGitBackedRepoSources',
         );
 

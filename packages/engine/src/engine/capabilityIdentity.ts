@@ -40,6 +40,8 @@ export interface CapabilityIdentityIndex {
 
 export interface BuildCapabilityIdentityIndexOptions {
     includeDisabledRepos?: boolean;
+    /** Already discovered with the same configuration during this refresh. */
+    discoveredPathsByRepo?: ReadonlyMap<string, readonly string[]>;
 }
 
 export type CapabilityReferenceResolutionKind =
@@ -120,7 +122,9 @@ function pushRepoEntries(
         return;
     }
 
-    const layerPaths = discoverLayersInRepo(repoRoot, repo.discover?.exclude);
+    const layerPaths =
+        options.discoveredPathsByRepo?.get(repoId) ??
+        discoverLayersInRepo(repoRoot, repo.discover?.exclude);
     for (const layerPath of layerPaths) {
         const normalizedPath = normalizeLayerPath(layerPath);
         const layerAbsPath = path.join(repoRoot, normalizedPath);

@@ -9,11 +9,13 @@ import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as jsonc from 'jsonc-parser';
+import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomUUID } from 'crypto';
 import type {
     AgentMetadataConformanceReport,
     AgentPluginDisposition,
     ApplyResult,
+    CapabilityIdentityIndex,
     CapabilityMetadata,
     CapabilityPluginCatalogEntry,
     CapabilityWarning,
@@ -129,11 +131,11 @@ import {
     restoreCapabilityCatalog,
     repairAgentPluginExtensionLayers,
     writeManagedViewsState,
-    type RefreshCommandOptions,
 } from './commandHelpers';
 import { ensureMetaFlowAiMetadataCache } from './starterMetadata';
 import {
     checkRepoSyncStatus,
+    isLocalGitRepositoryRoot,
     pullRepositoryFastForward,
     pushRepository,
     RepoSyncStatus,
@@ -141,6 +143,8 @@ import {
 } from './repoSyncStatus';
 import { loadCapabilityDetailModel, resolveCapabilityDetailTarget } from './capabilityDetails';
 import { createRefreshCoordinator } from '../refreshCoordinator';
+import { mergeRefreshCommandOptions, RefreshRequest, isSelectionRefresh } from '../refreshRequest';
+import { SELECTION_REFRESH_OPTIONS } from '../layerTreeCheckboxIdleRefresh';
 import { createPerformanceTimer } from '../performanceTelemetry';
 import {
     BUILT_IN_CAPABILITY_LAYER_PATH,
@@ -182,40 +186,6 @@ function writeGuiTestCompletionToken(workspaceRoot: string, operation: 'refresh'
     );
 }
 
-function mergeRefreshCommandOptions(
-    current: RefreshCommandOptions,
-    next: RefreshCommandOptions,
-): RefreshCommandOptions {
-    const mergeBoolean = (
-        left: boolean | undefined,
-        right: boolean | undefined,
-    ): boolean | undefined =>
-        left === true || right === true
-            ? true
-            : left === false || right === false
-              ? false
-              : undefined;
-
-    return {
-        skipAutoApply: mergeBoolean(current.skipAutoApply, next.skipAutoApply),
-        skipBuiltInAutoApply: mergeBoolean(current.skipBuiltInAutoApply, next.skipBuiltInAutoApply),
-        skipConfigMaintenance: mergeBoolean(
-            current.skipConfigMaintenance,
-            next.skipConfigMaintenance,
-        ),
-        skipRepoSync: mergeBoolean(current.skipRepoSync, next.skipRepoSync),
-        skipSettingsInjection: mergeBoolean(
-            current.skipSettingsInjection,
-            next.skipSettingsInjection,
-        ),
-        skipLoadingState: mergeBoolean(current.skipLoadingState, next.skipLoadingState),
-        skipStateChangeEvent: mergeBoolean(current.skipStateChangeEvent, next.skipStateChangeEvent),
-        preferStateConfig: mergeBoolean(current.preferStateConfig, next.preferStateConfig),
-        nonInteractive: mergeBoolean(current.nonInteractive, next.nonInteractive),
-        forceDiscovery: mergeBoolean(current.forceDiscovery, next.forceDiscovery),
-        forceDiscoveryRepoId: next.forceDiscoveryRepoId ?? current.forceDiscoveryRepoId,
-    };
-}
 import { resolveRepoDisplayLabel } from '../repoDisplayLabel';
 import { buildTreeSummaryCache, TreeSummaryCache } from '../treeSummary';
 
@@ -459,7 +429,9 @@ async function writeManagedSettingsState(
         sanitized.managedPluginUris = managedPluginUris;
     }
 
-    await context.workspaceState.update(SETTINGS_INJECTION_STATE_KEY, sanitized);
+    if (!isDeepStrictEqual(context.workspaceState.get(SETTINGS_INJECTION_STATE_KEY), sanitized)) {
+        await context.workspaceState.update(SETTINGS_INJECTION_STATE_KEY, sanitized);
+    }
 }
 
 function getCopilotPluginSettingsPath(workspaceRoot: string): string {
@@ -1974,9 +1946,19 @@ function discoverBuiltInCapabilityLayerPaths(sourceRoot: string | undefined): st
     });
 }
 
+function configuredManifest(
+    layerPath: string,
+    capabilityId: string,
+    resolved?: ReadonlyMap<string, LayerContent>,
+): CapabilityMetadata | undefined {
+    const layer = resolved?.get(layerPath);
+    return layer ? layer.capability : loadCapabilityManifestForLayer(layerPath, capabilityId);
+}
+
 function collectConfiguredCapabilityMetadata(
     config: MetaFlowConfig,
     workspaceRoot: string,
+    resolved: ReadonlyMap<string, LayerContent>,
 ): Record<
     string,
     {
@@ -2012,7 +1994,7 @@ function collectConfiguredCapabilityMetadata(
             const repoRoot = resolvePathFromWorkspace(workspaceRoot, repo.localPath);
             const layerAbsPath = path.join(repoRoot, source.path);
             const capabilityId = deriveCapabilityIdFromLayerPath(source.path, repoRoot);
-            const manifest = loadCapabilityManifestForLayer(layerAbsPath, capabilityId);
+            const manifest = configuredManifest(layerAbsPath, capabilityId, resolved);
             if (!manifest) {
                 continue;
             }
@@ -2035,7 +2017,7 @@ function collectConfiguredCapabilityMetadata(
         for (const layerPath of config.layers) {
             const layerAbsPath = path.join(repoRoot, layerPath);
             const capabilityId = deriveCapabilityIdFromLayerPath(layerPath, repoRoot);
-            const manifest = loadCapabilityManifestForLayer(layerAbsPath, capabilityId);
+            const manifest = configuredManifest(layerAbsPath, capabilityId, resolved);
             if (!manifest) {
                 continue;
             }
@@ -2110,6 +2092,7 @@ function capabilityWarningIdentity(warning: CapabilityWarning): string {
 export function collectConfiguredCapabilityDiagnosticWarnings(
     config: MetaFlowConfig,
     workspaceRoot: string,
+    resolved?: ReadonlyMap<string, LayerContent>,
 ): CapabilityWarning[] {
     const warnings: CapabilityWarning[] = [];
     const seen = new Set<string>();
@@ -2121,7 +2104,7 @@ export function collectConfiguredCapabilityDiagnosticWarnings(
         }
 
         const capabilityId = deriveCapabilityIdFromLayerPath(layerPath, repoRoot);
-        const manifest = loadCapabilityManifestForLayer(layerAbsPath, capabilityId);
+        const manifest = configuredManifest(layerAbsPath, capabilityId, resolved);
         for (const warning of manifest?.warnings ?? []) {
             const identity = capabilityWarningIdentity(warning);
             if (!seen.has(identity)) {
@@ -2694,11 +2677,6 @@ export function withBuiltInCapabilityProjected(
         (layer) => layer.repoId !== BUILT_IN_CAPABILITY_REPO_ID,
     );
 
-    const builtInLayerPaths = discoverBuiltInCapabilityLayerPaths(builtInState.sourceRoot);
-    const builtInLayerKeys = new Set(
-        builtInLayerPaths.map((layerPath) => normalizeBuiltInLayerPath(layerPath)),
-    );
-
     if (!builtInRepoEnabled) {
         // Keep the built-in repo row visible in projected config, but do not
         // surface any built-in capabilities while the repo checkbox is off.
@@ -2706,6 +2684,10 @@ export function withBuiltInCapabilityProjected(
         return projected;
     }
 
+    const builtInLayerPaths = discoverBuiltInCapabilityLayerPaths(builtInState.sourceRoot);
+    const builtInLayerKeys = new Set(
+        builtInLayerPaths.map((layerPath) => normalizeBuiltInLayerPath(layerPath)),
+    );
     for (const layerPath of builtInLayerPaths) {
         multiRepo.layerSources.push({
             repoId: BUILT_IN_CAPABILITY_REPO_ID,
@@ -2761,8 +2743,12 @@ async function resolveBuiltInCapabilitySourceRoot(
 
 async function loadBuiltInCapabilityRuntimeState(
     context: vscode.ExtensionContext,
+    reusableRoot?: string,
 ): Promise<BuiltInCapabilityRuntimeState> {
-    const cachedSourceRoot = await resolveBuiltInCapabilitySourceRoot(context);
+    const cachedSourceRoot =
+        reusableRoot && fs.existsSync(reusableRoot)
+            ? reusableRoot
+            : await resolveBuiltInCapabilitySourceRoot(context);
     return readBuiltInCapabilityRuntimeState(
         context.workspaceState,
         context.extensionPath,
@@ -2792,7 +2778,7 @@ async function writeBuiltInCapabilityWorkspaceState(
     }
 
     await context.workspaceState.update(BUILT_IN_CAPABILITY_STATE_KEY, payload);
-    return loadBuiltInCapabilityRuntimeState(context);
+    return loadBuiltInCapabilityRuntimeState(context, currentState.sourceRoot);
 }
 
 async function writeBuiltInLayerEnabledState(
@@ -3064,7 +3050,6 @@ function resolveOverlay(
         layerResolutionCache?: ResolveLayersCache;
         conformanceLayers?: readonly LayerContent[];
     },
-    emitLogs: boolean = true,
 ): {
     layers: LayerContent[];
     baseProfileFiles: EffectiveFile[];
@@ -3116,9 +3101,7 @@ function resolveOverlay(
         if (!seenCapabilityWarningMessages.has(message)) {
             seenCapabilityWarningMessages.add(message);
             capabilityWarnings.push(message);
-            if (emitLogs) {
-                logWarn(message);
-            }
+            logWarn(message);
         }
     };
 
@@ -3140,7 +3123,17 @@ function resolveOverlay(
 
     // Also load capability metadata from configured capabilities that are currently disabled,
     // so capability tooltips can still show details in the GUI.
-    const configuredCapabilityByLayer = collectConfiguredCapabilityMetadata(config, workspaceRoot);
+    const resolved = new Map<string, LayerContent>();
+    for (const layer of options?.conformanceLayers ?? layers) {
+        if (layer.rootPath) {
+            resolved.set(layer.rootPath, layer);
+        }
+    }
+    const configuredCapabilityByLayer = collectConfiguredCapabilityMetadata(
+        config,
+        workspaceRoot,
+        resolved,
+    );
     for (const [layerId, metadata] of Object.entries(configuredCapabilityByLayer)) {
         if (!capabilityByLayer[layerId]) {
             capabilityByLayer[layerId] = metadata;
@@ -3151,13 +3144,15 @@ function resolveOverlay(
         if (!seenCapabilityWarningMessages.has(warning)) {
             seenCapabilityWarningMessages.add(warning);
             capabilityWarnings.push(warning);
-            if (emitLogs) {
-                logWarn(warning);
-            }
+            logWarn(warning);
         }
     }
 
-    for (const warning of collectConfiguredCapabilityDiagnosticWarnings(config, workspaceRoot)) {
+    for (const warning of collectConfiguredCapabilityDiagnosticWarnings(
+        config,
+        workspaceRoot,
+        resolved,
+    )) {
         appendCapabilityWarning(warning);
     }
 
@@ -3169,9 +3164,7 @@ function resolveOverlay(
         if (!seenCapabilityWarningMessages.has(message)) {
             seenCapabilityWarningMessages.add(message);
             capabilityWarnings.push(message);
-            if (emitLogs) {
-                logWarn(message);
-            }
+            logWarn(message);
         }
     }
 
@@ -3187,9 +3180,7 @@ function resolveOverlay(
         if (!seenCapabilityWarningMessages.has(message)) {
             seenCapabilityWarningMessages.add(message);
             capabilityWarnings.push(message);
-            if (emitLogs) {
-                logWarn(message);
-            }
+            logWarn(message);
         }
     }
 
@@ -3206,13 +3197,11 @@ function resolveOverlay(
         appendCapabilityWarning(warning);
     }
 
-    const fileMap = buildEffectiveFileMap(layers);
-    let files = Array.from(fileMap.values());
-
-    const baseProfileFiles = [...files];
-    files = applyProfile(files, profile);
-
-    classifyFiles(files, injection, config.layerSources);
+    const { baseProfileFiles, effectiveFiles: files } = projectProfileFiles(
+        layers,
+        config,
+        injection,
+    );
     for (const warning of collectAgentPluginHookWarnings(files)) {
         appendCapabilityWarning(warning);
     }
@@ -3279,6 +3268,19 @@ function piTargetConfigDiagnostics(
     }));
 }
 
+function projectProfileFiles(
+    layers: LayerContent[],
+    config: MetaFlowConfig,
+    injection: InjectionConfig,
+): { baseProfileFiles: EffectiveFile[]; effectiveFiles: EffectiveFile[] } {
+    const files = Array.from(buildEffectiveFileMap(layers).values());
+    const baseProfileFiles = [...files];
+    const profile = config.activeProfile ? config.profiles?.[config.activeProfile] : undefined;
+    const effectiveFiles = applyProfile(files, profile);
+    classifyFiles(effectiveFiles, injection, config.layerSources);
+    return { baseProfileFiles, effectiveFiles };
+}
+
 function buildProfileEffectiveFilesLookup(
     config: MetaFlowConfig,
     workspaceRoot: string,
@@ -3304,12 +3306,17 @@ function buildProfileEffectiveFilesLookup(
         }
 
         const projectedProfileConfig = projectConfigForProfile(config, profileId);
-        profileEffectiveFilesByName[profileId] = resolveOverlay(
+        // Counts need the classified projection only. The active overlay already
+        // audits the full capability catalog and owns the published diagnostics.
+        const layers = resolveLayers(projectedProfileConfig, workspaceRoot, {
+            enableDiscovery: options?.enableDiscovery,
+            forceDiscoveryRepoIds: options?.forceDiscoveryRepoIds,
+            cache: options?.layerResolutionCache,
+        });
+        profileEffectiveFilesByName[profileId] = projectProfileFiles(
+            layers,
             projectedProfileConfig,
-            workspaceRoot,
             injection,
-            options,
-            false,
         ).effectiveFiles;
     }
 
@@ -3388,15 +3395,21 @@ async function persistConfig(
         // File does not exist yet — will write fresh JSON below.
     }
 
-    if (state) {
-        state.suppressConfigWatcherUntil = Date.now() + 1500;
-    }
-
     if (existing !== undefined) {
-        // Apply each top-level property as a targeted JSONC edit to preserve comments.
+        // Each modify reparses and formats the document. Leave unchanged sections
+        // (including their comments) alone. Preserve canonical property ordering.
+        const errors: jsonc.ParseError[] = [];
+        const parsed = jsonc.parse(existing, errors, { allowTrailingComma: true });
+        const previous: Record<string, unknown> | undefined =
+            !errors.length && parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                ? parsed
+                : undefined;
         let updated = existing;
         const formatOptions: jsonc.FormattingOptions = { tabSize: 2, insertSpaces: true };
         for (const key of topLevelKeys) {
+            if (previous && !Object.hasOwn(previous, key)) {
+                continue;
+            }
             if (!(key in authoredConfig)) {
                 const edits = jsonc.modify(updated, [key], undefined, {
                     formattingOptions: formatOptions,
@@ -3405,6 +3418,9 @@ async function persistConfig(
             }
         }
         for (const [key, value] of Object.entries(authoredConfig)) {
+            if (previous && JSON.stringify(previous[key]) === JSON.stringify(value)) {
+                continue;
+            }
             const edits = jsonc.modify(updated, [key], value, { formattingOptions: formatOptions });
             updated = jsonc.applyEdits(updated, edits);
         }
@@ -3567,16 +3583,20 @@ export async function maintainWorkspaceConfigCleanup(
 
 interface CapabilityIdentityDriftRepairPreview {
     managedState: ReturnType<typeof loadManagedState>;
+    currentIndex: CapabilityIdentityIndex;
     repairResult: ReturnType<typeof applyCapabilityReferenceRepairs>;
 }
 
 function previewCapabilityIdentityDriftRepair(
     config: MetaFlowConfig,
     workspaceRoot: string,
+    managedState: ReturnType<typeof loadManagedState>,
+    discoveredPathsByRepo: ReadonlyMap<string, readonly string[]>,
 ): CapabilityIdentityDriftRepairPreview {
-    const managedState = loadManagedState(workspaceRoot);
     const lastKnownIndex = managedStateToCapabilityIdentityIndex(managedState.capabilityIdentity);
-    const currentIndex = buildCapabilityIdentityIndexFromConfig(config, workspaceRoot);
+    const currentIndex = buildCapabilityIdentityIndexFromConfig(config, workspaceRoot, {
+        discoveredPathsByRepo,
+    });
     const resolutions = reconcileConfiguredCapabilityReferences(
         config,
         workspaceRoot,
@@ -3585,7 +3605,7 @@ function previewCapabilityIdentityDriftRepair(
     );
     const repairResult = applyCapabilityReferenceRepairs(cloneConfig(config), resolutions);
 
-    return { managedState, repairResult };
+    return { managedState, currentIndex, repairResult };
 }
 
 function applyCapabilityIdentityDriftRepair(
@@ -3603,8 +3623,9 @@ function applyCapabilityIdentityDriftRepair(
     );
     const repairResult = applyCapabilityReferenceRepairs(config, resolutions);
     const nextIndex = buildCapabilityIdentityIndexFromConfig(config, workspaceRoot);
-    managedState.capabilityIdentity = capabilityIdentityIndexToManagedState(nextIndex);
-    saveManagedState(workspaceRoot, managedState);
+    const latestState = loadManagedState(workspaceRoot);
+    latestState.capabilityIdentity = capabilityIdentityIndexToManagedState(nextIndex);
+    saveManagedState(workspaceRoot, latestState);
     return repairResult;
 }
 
@@ -3656,6 +3677,7 @@ function previewBuiltInCapabilityStateDriftRepair(
     builtInState: BuiltInCapabilityRuntimeState,
     workspaceRoot: string,
     lastKnownConfig: MetaFlowConfig,
+    previewIndex?: CapabilityIdentityIndex,
 ): BuiltInCapabilityStateRepairPreview {
     if (!builtInState.sourceRoot || !builtInState.layerStates) {
         return { repairs: [], layerStates: {} };
@@ -3669,7 +3691,8 @@ function previewBuiltInCapabilityStateDriftRepair(
 
     const managedState = loadManagedState(workspaceRoot);
     const lastKnownIndex = managedStateToCapabilityIdentityIndex(managedState.capabilityIdentity);
-    const currentIndex = buildCapabilityIdentityIndexFromConfig(lastKnownConfig, workspaceRoot);
+    const currentIndex =
+        previewIndex ?? buildCapabilityIdentityIndexFromConfig(lastKnownConfig, workspaceRoot);
     const staleReferenceConfig: MetaFlowConfig = {
         metadataRepos: [
             {
@@ -3745,9 +3768,14 @@ async function persistAutoAcceptRefreshUpdatesPreference(
     logInfo('Enabled metaflow.autoAcceptRefreshUpdates for this workspace.');
 }
 
-function saveCapabilityIdentitySnapshot(config: MetaFlowConfig, workspaceRoot: string): void {
+function saveCapabilityIdentitySnapshot(
+    config: MetaFlowConfig,
+    workspaceRoot: string,
+    previewIndex?: CapabilityIdentityIndex,
+): void {
     const managedState = loadManagedState(workspaceRoot);
-    const currentIndex = buildCapabilityIdentityIndexFromConfig(config, workspaceRoot);
+    const currentIndex =
+        previewIndex ?? buildCapabilityIdentityIndexFromConfig(config, workspaceRoot);
     managedState.capabilityIdentity = capabilityIdentityIndexToManagedState(currentIndex);
     saveManagedState(workspaceRoot, managedState);
 }
@@ -3820,6 +3848,7 @@ function discoverAndPersistRepoLayers(
     config: MetaFlowConfig,
     workspaceRoot: string,
     repoId: string,
+    discoveredPathsByRepo: Map<string, string[]>,
 ): number {
     if (config.metadataRepos && config.layerSources) {
         const repo = config.metadataRepos.find((candidate) => candidate.id === repoId);
@@ -3829,6 +3858,7 @@ function discoverAndPersistRepoLayers(
 
         const repoRoot = resolvePathFromWorkspace(workspaceRoot, repo.localPath);
         const discoveredLayers = discoverLayersInRepo(repoRoot, repo.discover?.exclude);
+        discoveredPathsByRepo.set(repoId, discoveredLayers);
         const existing = new Set(
             config.layerSources
                 .filter((source) => source.repoId === repoId)
@@ -3855,6 +3885,7 @@ function discoverAndPersistRepoLayers(
     if (repoId === 'primary' && config.metadataRepo && config.layers) {
         const repoRoot = resolvePathFromWorkspace(workspaceRoot, config.metadataRepo.localPath);
         const discoveredLayers = discoverLayersInRepo(repoRoot);
+        discoveredPathsByRepo.set(repoId, discoveredLayers);
         const existing = new Set(config.layers);
 
         let added = 0;
@@ -3876,42 +3907,31 @@ function discoverAndPersistRepoLayers(
 function discoverAndPersistConfiguredRepoLayers(
     config: MetaFlowConfig,
     workspaceRoot: string,
-    repoId?: string,
-    options?: { enableDiscovery?: boolean },
-): { totalAdded: number; rescannedRepoIds: string[] } {
-    if (config.metadataRepos && config.layerSources) {
-        const repoIds = config.metadataRepos
-            .filter((candidate) => {
-                if (repoId) {
-                    return candidate.id === repoId;
-                }
-
-                return options?.enableDiscovery === true;
-            })
-            .map((candidate) => candidate.id);
-
-        let totalAdded = 0;
-        for (const currentRepoId of repoIds) {
-            totalAdded += discoverAndPersistRepoLayers(config, workspaceRoot, currentRepoId);
-        }
-
-        return {
-            totalAdded,
-            rescannedRepoIds: repoIds,
-        };
+    repoIds: string[],
+): {
+    totalAdded: number;
+    rescannedRepoIds: string[];
+    discoveredPathsByRepo: Map<string, string[]>;
+} {
+    const discoveredPathsByRepo = new Map<string, string[]>();
+    const rescannedRepoIds =
+        config.metadataRepos && config.layerSources
+            ? config.metadataRepos
+                  .filter((repo) => !repoIds.length || repoIds.includes(repo.id))
+                  .map((repo) => repo.id)
+            : repoIds.includes('primary')
+              ? ['primary']
+              : [];
+    let totalAdded = 0;
+    for (const id of rescannedRepoIds) {
+        totalAdded += discoverAndPersistRepoLayers(
+            config,
+            workspaceRoot,
+            id,
+            discoveredPathsByRepo,
+        );
     }
-
-    if (repoId === 'primary') {
-        return {
-            totalAdded: discoverAndPersistRepoLayers(config, workspaceRoot, 'primary'),
-            rescannedRepoIds: ['primary'],
-        };
-    }
-
-    return {
-        totalAdded: 0,
-        rescannedRepoIds: [],
-    };
+    return { totalAdded, rescannedRepoIds, discoveredPathsByRepo };
 }
 
 function isGitRemoteUrl(repoUrl: string | undefined): boolean {
@@ -4041,27 +4061,10 @@ function parseGitRemoteVerboseOutput(stdout: string): GitRemoteInfo[] {
 }
 
 async function discoverLocalGitRepositoryState(repoRoot: string): Promise<LocalGitRepositoryState> {
+    if (!(await isLocalGitRepositoryRoot(repoRoot))) {
+        return { isGitRepo: false, remotes: [] };
+    }
     try {
-        const insideWorkTree = (
-            await runGitCommand(repoRoot, ['rev-parse', '--is-inside-work-tree'])
-        ).stdout.trim();
-        if (insideWorkTree !== 'true') {
-            return { isGitRepo: false, remotes: [] };
-        }
-
-        const topLevel = (
-            await runGitCommand(repoRoot, ['rev-parse', '--show-toplevel'])
-        ).stdout.trim();
-        const normalizedRepoRoot = path.normalize(repoRoot);
-        const normalizedTopLevel = path.normalize(topLevel);
-        const stableRepoRoot =
-            process.platform === 'win32' ? normalizedRepoRoot.toLowerCase() : normalizedRepoRoot;
-        const stableTopLevel =
-            process.platform === 'win32' ? normalizedTopLevel.toLowerCase() : normalizedTopLevel;
-        if (stableTopLevel !== stableRepoRoot) {
-            return { isGitRepo: false, remotes: [] };
-        }
-
         const remotes = await runGitCommand(repoRoot, ['remote', '-v']);
         return {
             isGitRepo: true,
@@ -4081,11 +4084,11 @@ async function discoverLocalGitRepoIds(
     const states = await Promise.all(
         candidates.map(async (candidate) => ({
             repoId: candidate.repoId,
-            state: await discoverLocalGitRepositoryState(candidate.localPath),
+            isGitRepo: await isLocalGitRepositoryRoot(candidate.localPath),
         })),
     );
-    for (const { repoId, state } of states) {
-        if (state.isGitRepo) {
+    for (const { repoId, isGitRepo } of states) {
+        if (isGitRepo) {
             repoIds.add(repoId);
         }
     }
@@ -5573,9 +5576,9 @@ export async function injectWorkspaceSettings(
             try {
                 const entryTarget = resolveSettingsEntryTarget(key, target);
                 const existing = wsConfig.inspect(key);
-                let scopeValue = getScopeValue(existing, entryTarget.effective);
+                const originalValue = getScopeValue(existing, entryTarget.effective);
                 const newValue = entriesByKey.get(key);
-                scopeValue = pruneBundledMetaFlowSettingsEntries(scopeValue, key, newValue);
+                let scopeValue = pruneBundledMetaFlowSettingsEntries(originalValue, key, newValue);
 
                 if (newValue === undefined) {
                     // Remove previously-managed entries for this key if any
@@ -5590,7 +5593,7 @@ export async function injectWorkspaceSettings(
                         prevManaged !== undefined ||
                         legacyTargetManaged !== undefined ||
                         legacyManaged !== undefined ||
-                        scopeValue !== getScopeValue(existing, entryTarget.effective)
+                        scopeValue !== originalValue
                     ) {
                         let cleaned = scopeValue;
                         if (prevManaged !== undefined) {
@@ -5602,7 +5605,9 @@ export async function injectWorkspaceSettings(
                         if (legacyManaged !== undefined) {
                             cleaned = removeSettingsEntries(cleaned, legacyManaged);
                         }
-                        await wsConfig.update(key, cleaned, entryTarget.configurationTarget);
+                        if (!isDeepStrictEqual(originalValue, cleaned)) {
+                            await wsConfig.update(key, cleaned, entryTarget.configurationTarget);
+                        }
 
                         if (legacyTargetManaged !== undefined) {
                             const legacyInspection = wsConfig.inspect(key);
@@ -5641,7 +5646,9 @@ export async function injectWorkspaceSettings(
                 }
 
                 const merged = mergeSettingsValue(scopeValue, newValue);
-                await wsConfig.update(key, merged, entryTarget.configurationTarget);
+                if (!isDeepStrictEqual(originalValue, merged)) {
+                    await wsConfig.update(key, merged, entryTarget.configurationTarget);
+                }
                 if (!newManagedEntriesByScope[entryTarget.effective]) {
                     newManagedEntriesByScope[entryTarget.effective] = {};
                 }
@@ -5953,10 +5960,13 @@ export function registerCommands(
 
     const refreshOpenCapabilityDetailsPanel = async (options?: { enabled?: boolean }) => {
         const request = capabilityDetailsPanel.getCurrentRequest();
+        if (!request) {
+            return capabilityDetailsPanel.getSnapshot();
+        }
         const ws = getWorkspace();
         const latestConfig = ws ? loadLatestConfigForMutation(ws.uri.fsPath, state) : undefined;
         const detailConfig = latestConfig ?? state.config;
-        if (!request || !ws || !detailConfig) {
+        if (!ws || !detailConfig) {
             return capabilityDetailsPanel.getSnapshot();
         }
 
@@ -5987,6 +5997,7 @@ export function registerCommands(
     const removeBuiltInCapability = async (options?: {
         confirm?: boolean;
         showMessages?: boolean;
+        stateAlreadyLoaded?: boolean;
     }): Promise<{
         changed: boolean;
         hasBuiltInSource: boolean;
@@ -5998,7 +6009,9 @@ export function registerCommands(
             return { changed: false, hasBuiltInSource: false, trackedFileCount: 0, removed: 0 };
         }
 
-        state.builtInCapability = await loadBuiltInCapabilityRuntimeState(context);
+        if (!options?.stateAlreadyLoaded) {
+            state.builtInCapability = await loadBuiltInCapabilityRuntimeState(context);
+        }
         const hasBuiltInMode = isBuiltInCapabilityActive(state.builtInCapability);
         const trackedFileCount = state.builtInCapability.synchronizedFiles.length;
         const managedState = loadManagedState(ws.uri.fsPath);
@@ -6122,9 +6135,9 @@ export function registerCommands(
     };
 
     // ── metaflow.refresh ───────────────────────────────────────────
-    const runRefresh = async (requestOptions: RefreshCommandOptions): Promise<void> => {
-        const arg = requestOptions;
-        const refreshOptions = extractRefreshCommandOptions(arg);
+    const runRefresh = async (refreshOptions: RefreshRequest): Promise<void> => {
+        const discoveryRepoIds = refreshOptions.discoveryRepoIds ?? [];
+        const selectionOnly = isSelectionRefresh(refreshOptions);
         const ws = getWorkspace();
         if (!ws) {
             return;
@@ -6261,20 +6274,24 @@ export function registerCommands(
                 : governanceResult.errors.map(cloneConfigError);
             state.governanceCompliance = undefined;
             let shouldAdvanceCapabilityIdentitySnapshot = true;
+            let previewIndex: CapabilityIdentityIndex | undefined;
+            const maintenanceConfig = result.config;
             if (!refreshOptions.skipConfigMaintenance) {
                 normalizeAndDeduplicateLayerPaths(result.config);
                 const discoveryResult = discoverAndPersistConfiguredRepoLayers(
                     result.config,
                     ws.uri.fsPath,
-                    refreshOptions.forceDiscoveryRepoId,
-                    { enableDiscovery: true },
+                    discoveryRepoIds,
                 );
                 let capabilityRepairPreview: CapabilityIdentityDriftRepairPreview | undefined;
                 try {
                     capabilityRepairPreview = previewCapabilityIdentityDriftRepair(
                         result.config,
                         ws.uri.fsPath,
+                        managedStateForCapabilityCatalog,
+                        discoveryResult.discoveredPathsByRepo,
                     );
+                    previewIndex = capabilityRepairPreview.currentIndex;
                 } catch (err: unknown) {
                     const message = err instanceof Error ? err.message : String(err);
                     logWarn(`Capability identity drift repair skipped: ${message}`);
@@ -6316,6 +6333,13 @@ export function registerCommands(
                         );
                     }
 
+                    // Revalidate after a user prompt or an actual reference repair.
+                    if (
+                        (!autoAcceptRefreshUpdates && !suppressRefreshUpdatePrompts) ||
+                        pendingRepairCount > 0
+                    ) {
+                        previewIndex = undefined;
+                    }
                     const configUpdateDecision: RefreshUpdateDecision = autoAcceptRefreshUpdates
                         ? { shouldPersist: true, rememberPreference: false }
                         : suppressRefreshUpdatePrompts
@@ -6327,7 +6351,7 @@ export function registerCommands(
                     }
                     const shouldPersistConfig = configUpdateDecision.shouldPersist;
 
-                    if (shouldPersistConfig && capabilityRepairPreview) {
+                    if (shouldPersistConfig && capabilityRepairPreview && pendingRepairCount > 0) {
                         capabilityRepairPreview.repairResult = applyCapabilityIdentityDriftRepair(
                             result.config,
                             ws.uri.fsPath,
@@ -6378,10 +6402,17 @@ export function registerCommands(
             }
             refreshTimer.mark('config-maintenance');
             const capabilityCatalogEntries = capabilityCatalogFromConfig(result.config);
-            managedStateForCapabilityCatalog.capabilityCatalog = {
-                entries: capabilityCatalogEntries,
-            };
-            saveManagedState(ws.uri.fsPath, managedStateForCapabilityCatalog);
+            if (
+                !isDeepStrictEqual(
+                    managedStateForCapabilityCatalog.capabilityCatalog?.entries,
+                    capabilityCatalogEntries,
+                )
+            ) {
+                // A mode change or a repair may have updated state while awaiting consent.
+                const latestState = loadManagedState(ws.uri.fsPath);
+                latestState.capabilityCatalog = { entries: capabilityCatalogEntries };
+                saveManagedState(ws.uri.fsPath, latestState);
+            }
             state.config = result.config;
             state.configPath = result.configPath;
             state.migrationRequired = result.migrationRequired === true;
@@ -6398,7 +6429,15 @@ export function registerCommands(
             }
             result.config = state.config;
             state.activeProfile = result.config.activeProfile;
-            state.builtInCapability = await loadBuiltInCapabilityRuntimeState(context);
+            // Only a full refresh or a scan of the bundle itself needs to
+            // fingerprint the extension assets. Always reread workspace choices.
+            const externalRescan =
+                discoveryRepoIds.length > 0 &&
+                !discoveryRepoIds.includes(BUILT_IN_CAPABILITY_REPO_ID);
+            state.builtInCapability = await loadBuiltInCapabilityRuntimeState(
+                context,
+                selectionOnly || externalRescan ? state.builtInCapability.sourceRoot : undefined,
+            );
 
             const aiMetadataAutoApplyMode = normalizeAiMetadataAutoApplyMode(
                 workspaceConfig.get<unknown>(AI_METADATA_AUTO_APPLY_MODE_SETTING_KEY, false),
@@ -6419,16 +6458,18 @@ export function registerCommands(
                         aiMetadataAutoApplyMode,
                     );
                 } else if (hasExplicitAiMetadataAutoApplySetting) {
-                    await removeBuiltInCapability({ confirm: false });
-                    state.builtInCapability = await loadBuiltInCapabilityRuntimeState(context);
+                    await removeBuiltInCapability({ confirm: false, stateAlreadyLoaded: true });
                 }
             }
 
-            const builtInRepairPreview = previewBuiltInCapabilityStateDriftRepair(
-                state.builtInCapability,
-                ws.uri.fsPath,
-                result.config,
-            );
+            const builtInRepairPreview = selectionOnly
+                ? { repairs: [], layerStates: {} }
+                : previewBuiltInCapabilityStateDriftRepair(
+                      state.builtInCapability,
+                      ws.uri.fsPath,
+                      result.config,
+                      result.config === maintenanceConfig ? previewIndex : undefined,
+                  );
             if (builtInRepairPreview.repairs.length > 0) {
                 const builtInUpdateDecision: RefreshUpdateDecision = autoAcceptRefreshUpdates
                     ? { shouldPersist: true, rememberPreference: false }
@@ -6460,7 +6501,9 @@ export function registerCommands(
             }
 
             const gitRepos = resolveGitBackedRepoSources(result.config, ws.uri.fsPath);
-            state.localGitRepoIds = await discoverLocalGitRepoIds(result.config, ws.uri.fsPath);
+            if (!selectionOnly) {
+                state.localGitRepoIds = await discoverLocalGitRepoIds(result.config, ws.uri.fsPath);
+            }
             if (refreshOptions.skipRepoSync === true) {
                 pruneRepoSyncStatusToRepos(
                     state,
@@ -6492,9 +6535,7 @@ export function registerCommands(
                 const activeProfileConfig = projectConfigForProfile(projectedConfig);
                 const layerResolutionOptions = {
                     enableDiscovery: shouldEnableDiscovery,
-                    forceDiscoveryRepoIds: refreshOptions.forceDiscoveryRepoId
-                        ? [refreshOptions.forceDiscoveryRepoId]
-                        : undefined,
+                    forceDiscoveryRepoIds: discoveryRepoIds.length ? discoveryRepoIds : undefined,
                     cache: layerResolutionCache,
                 };
                 const conformanceLayers = resolveLayers(
@@ -6502,8 +6543,17 @@ export function registerCommands(
                     ws.uri.fsPath,
                     layerResolutionOptions,
                 );
-                if (shouldAdvanceCapabilityIdentitySnapshot) {
-                    saveCapabilityIdentitySnapshot(result.config, ws.uri.fsPath);
+                // A selection-only refresh must not rescan every repo or advance a
+                // snapshot for which no identity repair was considered.
+                if (
+                    shouldAdvanceCapabilityIdentitySnapshot &&
+                    !refreshOptions.skipConfigMaintenance
+                ) {
+                    saveCapabilityIdentitySnapshot(
+                        result.config,
+                        ws.uri.fsPath,
+                        result.config === maintenanceConfig ? previewIndex : undefined,
+                    );
                 }
                 if (governanceResult.ok) {
                     state.governanceCompliance = evaluateGovernanceCompliance(
@@ -6596,8 +6646,8 @@ export function registerCommands(
                     state.effectiveFiles,
                     {
                         enableDiscovery: shouldEnableDiscovery,
-                        forceDiscoveryRepoIds: refreshOptions.forceDiscoveryRepoId
-                            ? [refreshOptions.forceDiscoveryRepoId]
+                        forceDiscoveryRepoIds: discoveryRepoIds.length
+                            ? discoveryRepoIds
                             : undefined,
                         layerResolutionCache,
                     },
@@ -6689,7 +6739,7 @@ export function registerCommands(
         }
     };
 
-    const refreshCoordinator = createRefreshCoordinator<RefreshCommandOptions>({
+    const refreshCoordinator = createRefreshCoordinator<RefreshRequest>({
         execute: runRefresh,
         onSettled: () => {
             const commandWorkspace = getWorkspace();
@@ -6706,9 +6756,15 @@ export function registerCommands(
     });
     context.subscriptions.push({ dispose: () => refreshCoordinator.dispose() });
     context.subscriptions.push(
-        vscode.commands.registerCommand('metaflow.refresh', (arg?: unknown) =>
-            refreshCoordinator.request(extractRefreshCommandOptions(arg)),
-        ),
+        vscode.commands.registerCommand('metaflow.refresh', (arg?: unknown) => {
+            const options = extractRefreshCommandOptions(arg);
+            return refreshCoordinator.request({
+                ...options,
+                discoveryRepoIds: options.forceDiscoveryRepoId
+                    ? [options.forceDiscoveryRepoId]
+                    : [],
+            });
+        }),
     );
 
     // ── metaflow.preview ───────────────────────────────────────────
@@ -7421,6 +7477,9 @@ export function registerCommands(
         }),
     );
 
+    const refreshSelection = () =>
+        vscode.commands.executeCommand('metaflow.refresh', SELECTION_REFRESH_OPTIONS);
+
     // ── metaflow.toggleLayer ───────────────────────────────────────
     context.subscriptions.push(
         vscode.commands.registerCommand('metaflow.toggleLayer', async (arg?: unknown) => {
@@ -7486,10 +7545,7 @@ export function registerCommands(
                     `Toggled built-in MetaFlow capability${typeof requestedLayerPath === 'string' ? ` at ${normalizeBuiltInLayerPath(requestedLayerPath)}` : ''}: ${nextLayerEnabled ? 'enabled' : 'disabled'}`,
                 );
                 if (!deferRefresh) {
-                    await vscode.commands.executeCommand('metaflow.refresh', {
-                        skipRepoSync: true,
-                        preferStateConfig: true,
-                    });
+                    await refreshSelection();
                 }
                 return refreshOpenCapabilityDetailsPanel({ enabled: nextLayerEnabled });
             }
@@ -7618,10 +7674,7 @@ export function registerCommands(
                     );
                 }
                 if (!deferRefresh) {
-                    await vscode.commands.executeCommand('metaflow.refresh', {
-                        skipRepoSync: true,
-                        preferStateConfig: true,
-                    });
+                    await refreshSelection();
                 }
                 return refreshOpenCapabilityDetailsPanel({ enabled: nextLayerEnabled });
             } catch (error: unknown) {
@@ -7803,9 +7856,7 @@ export function registerCommands(
                 `Toggled branch ${requestedRepoId ?? 'all repos'}/${normalizedBranchPath}: ${requestedCheckedState ? 'enabled' : 'disabled'} (${updatedLayerIds.size} ${updatedLayerIds.size === 1 ? 'capability' : 'capabilities'})${scopedMutation ? ` (profile: ${scopedMutation.profileId})` : ''}`,
             );
             if (!deferRefresh) {
-                await vscode.commands.executeCommand('metaflow.refresh', {
-                    skipRepoSync: true,
-                });
+                await refreshSelection();
             }
         }),
     );
@@ -8399,9 +8450,7 @@ export function registerCommands(
                     `Toggled built-in repo source ${repoId}: ${nextEnabled ? 'enabled' : 'disabled'}`,
                 );
                 if (!deferRefresh) {
-                    await vscode.commands.executeCommand('metaflow.refresh', {
-                        skipRepoSync: true,
-                    });
+                    await refreshSelection();
                 }
                 return;
             }
@@ -8449,9 +8498,7 @@ export function registerCommands(
             }
 
             if (!deferRefresh) {
-                await vscode.commands.executeCommand('metaflow.refresh', {
-                    skipRepoSync: true,
-                });
+                await refreshSelection();
             }
         }),
     );
@@ -8496,19 +8543,22 @@ export function registerCommands(
 
             logInfo(`Rescanning repository ${repoId}...`);
 
-            const addedLayers = discoverAndPersistRepoLayers(state.config, ws.uri.fsPath, repoId);
-            if (addedLayers > 0 && state.configPath) {
-                await persistConfig(state.configPath, state.config, state);
-                logInfo(
-                    `Discovered ${addedLayers} new ${addedLayers === 1 ? 'capability' : 'capabilities'} for ${repoId} and updated config.`,
-                );
-            }
+            // The serialized refresh owns discovery, consent and catalog persistence.
+            const previousPaths = new Set(
+                state.config.layerSources
+                    ?.filter((source) => source.repoId === repoId)
+                    .map((source) => source.path),
+            );
 
             await vscode.commands.executeCommand('metaflow.refresh', {
                 skipRepoSync: true,
                 forceDiscovery: true,
                 forceDiscoveryRepoId: repoId,
             });
+            const addedLayers =
+                state.config?.layerSources?.filter(
+                    (source) => source.repoId === repoId && !previousPaths.has(source.path),
+                ).length ?? 0;
 
             const autoApplyEnabled = vscode.workspace
                 .getConfiguration('metaflow', ws.uri)

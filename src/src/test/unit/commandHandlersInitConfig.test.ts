@@ -257,6 +257,7 @@ function createCommandHandlersHarness(initResult: boolean) {
             return {
                 checkRepoSyncStatus: async () => ({ kind: 'nonGit', reason: 'not a git repo' }),
                 pullRepositoryFastForward: async () => ({ ok: true, message: 'ok' }),
+                isLocalGitRepositoryRoot: async () => false,
                 runGitCommand: async () => ({ stdout: '', stderr: '' }),
                 RepoSyncStatus: {},
             };
@@ -608,7 +609,14 @@ suite('Command Handlers initConfig command', () => {
                 [
                     {
                         command: 'metaflow.refresh',
-                        args: [{ skipRepoSync: true }],
+                        args: [
+                            {
+                                selectionOnly: true,
+                                skipRepoSync: true,
+                                skipConfigMaintenance: true,
+                                skipLoadingState: true,
+                            },
+                        ],
                     },
                 ],
             );
@@ -665,7 +673,14 @@ suite('Command Handlers initConfig command', () => {
                 [
                     {
                         command: 'metaflow.refresh',
-                        args: [{ skipRepoSync: true, preferStateConfig: true }],
+                        args: [
+                            {
+                                selectionOnly: true,
+                                skipRepoSync: true,
+                                skipConfigMaintenance: true,
+                                skipLoadingState: true,
+                            },
+                        ],
                     },
                 ],
             );

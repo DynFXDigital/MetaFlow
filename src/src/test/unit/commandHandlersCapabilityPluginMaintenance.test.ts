@@ -2,6 +2,7 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { LAYER_TREE_CHECKBOX_IDLE_REFRESH_OPTIONS } from '../../layerTreeCheckboxIdleRefresh';
 import { buildTreeSummaryCache, summarizeLayerContents, summarizeRepo } from '../../treeSummary';
 
 function loadCommandHandlers(
@@ -16,6 +17,9 @@ function loadCommandHandlers(
         parent: NodeModule | null,
         isMain: boolean,
     ): unknown {
+        if (request === '../views/statusBar') {
+            return { updateStatusBar: () => {} };
+        }
         if (request === 'vscode') {
             return (
                 vscodeOverride ?? {
@@ -62,6 +66,161 @@ function loadCommandHandlers(
 }
 
 suite('Command handler capability plugin maintenance helpers', () => {
+    test('rescans discover new layers once without changing selections or rewriting settings', async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metaflow-rescan-'));
+        const configPath = path.join(root, '.metaflow', 'config.jsonc');
+        const repo = path.join(root, 'metadata');
+        const addLayer = (name: string) => {
+            const prompts = path.join(repo, name, 'prompts');
+            fs.mkdirSync(prompts, { recursive: true });
+            fs.writeFileSync(path.join(prompts, `${name}.prompt.md`), '# Prompt');
+        };
+        const subscriptions: { dispose(): void }[] = [];
+        const commands = new Map<string, (arg?: unknown) => unknown>();
+        const run = async (name: string, arg?: unknown) => {
+            const command = commands.get(name);
+            assert.ok(command, name);
+            return command(arg);
+        };
+        const store = new Map<string, unknown>();
+        const settings = new Map<string, unknown>();
+        const writes: string[] = [];
+        const noop = () => {};
+        const { createState, registerCommands } = loadCommandHandlers({
+            EventEmitter: class {
+                fire = noop;
+            },
+            ExtensionMode: { Test: 3 },
+            ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
+            Uri: { file: (fsPath: string) => ({ fsPath }) },
+            window: {
+                createOutputChannel: () => ({ appendLine: noop, show: noop, dispose: noop }),
+                showInformationMessage: async () => undefined,
+                showErrorMessage: (message: string) => assert.fail(message),
+            },
+            workspace: {
+                workspaceFolders: [{ uri: { fsPath: root, scheme: 'file' } }],
+                getConfiguration: () => ({
+                    get: (key: string, fallback: unknown) =>
+                        key === 'autoApply' ? false : fallback,
+                    inspect: (key: string) => ({ workspaceValue: settings.get(key) }),
+                    update: async (key: string, value: unknown) => {
+                        writes.push(key);
+                        settings.set(key, value);
+                    },
+                }),
+            },
+            commands: {
+                registerCommand: (name: string, fn: (arg?: unknown) => unknown) => {
+                    commands.set(name, fn);
+                    return { dispose: noop };
+                },
+                executeCommand: run,
+            },
+        });
+        try {
+            addLayer('base');
+            addLayer('extra');
+            const bundle = path.join(root, 'assets', 'metaflow-ai-metadata');
+            const bundledFile = path.join(bundle, 'example.txt');
+            fs.mkdirSync(bundle, { recursive: true });
+            fs.writeFileSync(bundledFile, 'original');
+            fs.mkdirSync(path.dirname(configPath));
+            fs.writeFileSync(
+                configPath,
+                `{
+                "compatibilityVersion": 6,
+                "metadataRepos": [{ "id": "repo", /* preserve */ "localPath": "metadata" }],
+                "profiles": {
+                    "default": { "enabledCapabilities": ["repo:base"] },
+                    "both": { "enabledCapabilities": ["repo:base", "repo:extra"] }
+                },
+                "activeProfile": "default"
+            }`,
+            );
+            const state = createState();
+            registerCommands(
+                {
+                    subscriptions,
+                    extensionMode: 3,
+                    extensionPath: root,
+                    globalStorageUri: { fsPath: path.join(root, 'storage') },
+                    extension: { id: 'fixture', packageJSON: { version: '1.0.0' } },
+                    workspaceState: {
+                        get: (key: string) => store.get(key),
+                        update: async (key: string, value: unknown) => store.set(key, value),
+                    },
+                } as never,
+                state,
+                { clear: noop, delete: noop, set: noop } as never,
+                { getCurrentRequest: noop, getSnapshot: noop } as never,
+            );
+
+            await run('metaflow.refresh', { skipRepoSync: true });
+            assert.ok(settings.has('chat.promptFilesLocations'));
+            const initialCache = state.builtInCapability.sourceRoot;
+            assert.ok(initialCache && initialCache.startsWith(path.join(root, 'storage')));
+            fs.writeFileSync(bundledFile, 'changed');
+            const rescan = async (name: string, activeCount: number) => {
+                addLayer(name);
+                writes.length = 0;
+                let scans = 0;
+                const nativeFs: typeof fs = require('fs');
+                const original = nativeFs.readdirSync;
+                nativeFs.readdirSync = new Proxy(original, {
+                    apply(target, thisArg, args) {
+                        if (args[0] === repo) {
+                            scans++;
+                        }
+                        return Reflect.apply(target, thisArg, args);
+                    },
+                });
+                try {
+                    await run('metaflow.rescanRepository', { repoId: 'repo' });
+                } finally {
+                    nativeFs.readdirSync = original;
+                }
+                assert.strictEqual(scans, 1);
+                const added = state.config?.layerSources?.filter((layer) => layer.path === name);
+                assert.strictEqual(added?.length, 1);
+                assert.strictEqual(added[0].enabled, false);
+                assert.deepStrictEqual(writes, []);
+                const profiles = state.treeSummaryCache?.profileSummaries;
+                assert.strictEqual(profiles?.both.totalActive, 2);
+                assert.strictEqual(profiles?.default.totalActive, activeCount);
+                assert.strictEqual(state.effectiveFiles.length, activeCount);
+            };
+            await rescan('new', 1);
+            await run('metaflow.toggleLayer', {
+                repoId: 'repo',
+                layerPath: 'new',
+                checked: true,
+                deferRefresh: true,
+            });
+            await run('metaflow.refresh', LAYER_TREE_CHECKBOX_IDLE_REFRESH_OPTIONS);
+            assert.ok(
+                state.effectiveFiles.some((file) => file.relativePath === 'prompts/new.prompt.md'),
+            );
+            assert.deepStrictEqual(writes, ['chat.promptFilesLocations']);
+            await rescan('later', 2);
+            assert.ok(fs.readFileSync(configPath, 'utf8').includes('/* preserve */'));
+            assert.strictEqual(state.builtInCapability.sourceRoot, initialCache);
+            await run('metaflow.refresh', { skipRepoSync: true });
+            const updatedCache = state.builtInCapability.sourceRoot;
+            assert.ok(updatedCache && updatedCache !== initialCache);
+            assert.ok(updatedCache.startsWith(path.join(root, 'storage')));
+            fs.rmSync(updatedCache, { recursive: true });
+            await rescan('after-removal', 2);
+            assert.strictEqual(
+                fs.readFileSync(path.join(updatedCache, 'example.txt'), 'utf8'),
+                'changed',
+            );
+        } finally {
+            subscriptions.forEach((subscription) => subscription.dispose());
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    });
+
     test('projects enabled built-in metadata into active tree counts', async () => {
         const { withBuiltInCapabilityProjected } = loadCommandHandlers();
         const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metaflow-built-in-counts-'));

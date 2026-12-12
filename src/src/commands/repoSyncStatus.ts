@@ -1,4 +1,6 @@
 import { execFile } from 'child_process';
+import { stat } from 'fs/promises';
+import * as path from 'path';
 import { promisify } from 'util';
 
 const execFileAsync = promisify(execFile);
@@ -76,6 +78,42 @@ export async function runGitCommand(repoRoot: string, args: string[]): Promise<G
         stdout: result.stdout,
         stderr: result.stderr,
     };
+}
+
+function comparableGitPath(value: string): string {
+    const normalized = path.normalize(value);
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/** Identify a working tree root without enumerating remotes during refresh. */
+export async function isLocalGitRepositoryRoot(
+    repoRoot: string,
+    runGit: GitCommandRunner = runGitCommand,
+): Promise<boolean> {
+    try {
+        // Linked worktrees and submodules use a .git file. Explicit Git paths
+        // can also point to a repository outside the configured folder.
+        if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_COMMON_DIR) {
+            const marker = await stat(path.join(repoRoot, '.git'));
+            if (!marker.isDirectory() && !marker.isFile()) {
+                return false;
+            }
+        }
+
+        const { stdout } = await runGit(repoRoot, [
+            'rev-parse',
+            '--is-inside-work-tree',
+            '--show-toplevel',
+        ]);
+        const lines = trimOutput(stdout).split(/\r?\n/);
+        return (
+            lines.length === 2 &&
+            lines[0] === 'true' &&
+            comparableGitPath(lines[1]) === comparableGitPath(repoRoot)
+        );
+    } catch {
+        return false;
+    }
 }
 
 export function classifyAheadBehind(aheadCount: number, behindCount: number): RepoSyncState {

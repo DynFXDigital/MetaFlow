@@ -382,6 +382,7 @@ suite('Command Helpers', () => {
             }),
             {
                 skipAutoApply: true,
+                selectionOnly: false,
                 skipBuiltInAutoApply: undefined,
                 skipConfigMaintenance: undefined,
                 skipRepoSync: undefined,
@@ -402,6 +403,7 @@ suite('Command Helpers', () => {
             }),
             {
                 skipAutoApply: undefined,
+                selectionOnly: false,
                 skipBuiltInAutoApply: undefined,
                 skipConfigMaintenance: undefined,
                 skipRepoSync: undefined,
@@ -424,6 +426,7 @@ suite('Command Helpers', () => {
             }),
             {
                 skipAutoApply: undefined,
+                selectionOnly: false,
                 skipBuiltInAutoApply: undefined,
                 skipConfigMaintenance: true,
                 skipRepoSync: true,

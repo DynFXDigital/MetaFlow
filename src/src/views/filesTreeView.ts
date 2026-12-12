@@ -405,6 +405,8 @@ export class FilesTreeViewProvider implements vscode.TreeDataProvider<FileTreeNo
     readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
     private readonly _parentMap = new WeakMap<FileTreeNode, FileTreeNode | undefined>();
     private readonly directoryManifestByPath = new Map<string, DirectoryManifestMetadata | null>();
+    private sourceRoots?: SourceRoot[];
+    private capabilityMetadataByLayerId?: Map<string, CapabilityMetadata>;
     private searchQuery: string | undefined;
     private searchVersion = 0;
 
@@ -413,13 +415,12 @@ export class FilesTreeViewProvider implements vscode.TreeDataProvider<FileTreeNo
         private readonly modeResolver: () => FilesViewMode = () =>
             readManagedViewsState(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath).filesViewMode,
     ) {
-        state.onDidChange.event(() => {
-            this.directoryManifestByPath.clear();
-            this._onDidChangeTreeData.fire(undefined);
-        });
+        state.onDidChange.event(() => this.refresh());
     }
 
     refresh(): void {
+        this.sourceRoots = undefined;
+        this.capabilityMetadataByLayerId = undefined;
         this.directoryManifestByPath.clear();
         this._onDidChangeTreeData.fire(undefined);
     }
@@ -626,6 +627,10 @@ export class FilesTreeViewProvider implements vscode.TreeDataProvider<FileTreeNo
     }
 
     private getSourceRoots(): SourceRoot[] {
+        return (this.sourceRoots ??= this.buildSourceRoots());
+    }
+
+    private buildSourceRoots(): SourceRoot[] {
         const config = this.state.config;
         const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
@@ -715,7 +720,7 @@ export class FilesTreeViewProvider implements vscode.TreeDataProvider<FileTreeNo
         return normalized === '' ? '.' : normalized;
     }
 
-    private getCapabilityMetadataByLayerId(): Map<string, CapabilityMetadata> {
+    private buildCapabilityMetadataByLayerId(): Map<string, CapabilityMetadata> {
         const capabilityByLayer = new Map<string, CapabilityMetadata>();
 
         for (const [layerId, metadata] of Object.entries(this.state.capabilityByLayer ?? {})) {
@@ -917,7 +922,8 @@ export class FilesTreeViewProvider implements vscode.TreeDataProvider<FileTreeNo
             return undefined;
         }
 
-        const capability = this.getCapabilityMetadataByLayerId().get(
+        this.capabilityMetadataByLayerId ??= this.buildCapabilityMetadataByLayerId();
+        const capability = this.capabilityMetadataByLayerId.get(
             this.normalizeLayerId(`${repoId}/${prefix}`),
         );
         if (capability) {

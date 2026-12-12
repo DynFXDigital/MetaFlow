@@ -17,6 +17,7 @@ export function createLayerTreeCheckboxQueue(
     let pendingSettlementClearSequence = 0;
     let deferredSettlementClearSequence = 0;
     let settlementQueuedOrRunning = false;
+    let mutationVersion = 0;
 
     const enqueueOperation = (operation: () => Promise<void>): Promise<void> => {
         const run = operationQueue.then(operation, operation);
@@ -37,9 +38,14 @@ export function createLayerTreeCheckboxQueue(
         }
 
         settlementQueuedOrRunning = true;
+        const version = mutationVersion;
         void enqueueOperation(async () => {
             try {
-                await options.settle();
+                // A click may have arrived while we waited behind a slow write.
+                // Only the settlement queued after the latest write may start the idle timer.
+                if (version === mutationVersion) {
+                    await options.settle();
+                }
             } catch (error: unknown) {
                 options.onSettleError(error);
             } finally {
@@ -56,7 +62,10 @@ export function createLayerTreeCheckboxQueue(
     };
 
     return {
-        enqueueMutation: (mutation) => enqueueOperation(mutation),
+        enqueueMutation: (mutation) => {
+            mutationVersion++;
+            return enqueueOperation(mutation);
+        },
         scheduleSettlement: (clearThroughSequence) => {
             pendingSettlementClearSequence = Math.max(
                 pendingSettlementClearSequence,

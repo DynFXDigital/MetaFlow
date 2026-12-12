@@ -188,6 +188,44 @@ suite('FilesTreeView – artifact-type grouping', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     });
 
+    test('sibling folders share one capability lookup until state changes', () => {
+        const { FilesTreeViewProvider } = loadFilesTreeView();
+        const files = ['alpha', 'beta'].map((name) => ({
+            ...makeFile('.github/prompts/a.md', `/repo/${name}/.github/prompts/a.md`, `r/${name}`),
+            sourceRepo: 'r',
+        }));
+        let changed!: () => void;
+        let reads = 0;
+        let name = 'Alpha';
+        const state = makeState(files, {
+            metadataRepos: [{ id: 'r', localPath: '/repo' }],
+        });
+        state.onDidChange.event = (listener) => {
+            changed = listener as () => void;
+            return { dispose: () => {} };
+        };
+        const provider = new FilesTreeViewProvider(
+            {
+                ...state,
+                get capabilityByLayer() {
+                    reads++;
+                    return { 'r/alpha': { name }, 'r/beta': { name: 'Beta' } };
+                },
+            },
+            () => 'repoTree',
+        );
+        const [repo] = provider.getChildren();
+        const labels = () => provider.getChildren(repo).map((item) => item.label);
+        assert.deepStrictEqual(labels(), ['Alpha', 'Beta']);
+        assert.deepStrictEqual(labels(), ['Alpha', 'Beta']);
+        assert.strictEqual(reads, 1);
+
+        name = 'Gamma';
+        changed();
+        assert.deepStrictEqual(labels(), ['Beta', 'Gamma']);
+        assert.strictEqual(reads, 2);
+    });
+
     // FTV-AT-01: unified mode root is ArtifactTypeItems in canonical order
     test('FTV-AT-01: unified root returns ArtifactTypeItems in TYPE_ORDER', () => {
         const { FilesTreeViewProvider } = loadFilesTreeView();

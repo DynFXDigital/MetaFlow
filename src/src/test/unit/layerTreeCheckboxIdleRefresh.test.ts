@@ -32,8 +32,7 @@ class FakeTimers {
 
     fireNext(): void {
         const nextEntry = this.pending.entries().next().value as
-            | [number, { callback: TimerCallback; delayMs: number }]
-            | undefined;
+            [number, { callback: TimerCallback; delayMs: number }] | undefined;
         if (!nextEntry) {
             assert.fail('expected a pending timer');
         }
@@ -112,8 +111,8 @@ suite('Layer tree checkbox idle refresh', () => {
 
         assert.deepStrictEqual(receivedOptions, {
             skipRepoSync: true,
+            selectionOnly: true,
             skipConfigMaintenance: true,
-            preferStateConfig: true,
             skipLoadingState: true,
             skipStateChangeEvent: true,
         });
@@ -154,14 +153,37 @@ suite('Layer tree checkbox idle refresh', () => {
 
         firstRefresh.resolve();
         await flushMicrotasks();
-        assert.strictEqual(stateChangeCount, 1);
-        assert.strictEqual(fakeTimers.pendingCount, 1);
-        assert.strictEqual(fakeTimers.pendingDelayMs, 7);
+        assert.strictEqual(fakeTimers.pendingCount, 0);
+        assert.strictEqual(refreshCount, 2, 'do not wait for a second debounce interval');
+        assert.strictEqual(stateChangeCount, 1, 'only publish the final selection');
+    });
 
+    test('waits for the new mutation to persist before refreshing a burst', async () => {
+        const fakeTimers = new FakeTimers();
+        const first = deferred();
+        let publications = 0;
+        const scheduler = createLayerTreeCheckboxIdleRefreshScheduler({
+            timers: fakeTimers.timers,
+            executeRefresh: () => first.promise,
+            fireStateChanged: () => publications++,
+            onRefreshError: (error) => {
+                throw error;
+            },
+        });
+        scheduler.schedule();
+        assert.strictEqual(fakeTimers.pendingDelayMs, 300);
+        scheduler.beginMutation();
+        assert.strictEqual(fakeTimers.pendingCount, 0);
+        scheduler.schedule();
+        fakeTimers.fireNext();
+        scheduler.beginMutation();
+        first.resolve();
+        await flushMicrotasks();
+        assert.strictEqual(publications, 0);
+        scheduler.schedule();
         fakeTimers.fireNext();
         await flushMicrotasks();
-        assert.strictEqual(refreshCount, 2);
-        assert.strictEqual(stateChangeCount, 2);
+        assert.strictEqual(publications, 1);
     });
 
     test('clears a pending refresh when disposed', async () => {

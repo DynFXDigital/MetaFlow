@@ -462,6 +462,47 @@ describe('Engine package: overlay pipeline', () => {
         assert.strictEqual(cache.layerContents.size, 1);
     });
 
+    it('enumerates each layer directory once for independent overlay and audit records', () => {
+        const layer = path.join(tmpDir, 'repo', 'core');
+        const instructions = path.join(layer, '.github', 'instructions');
+        fs.mkdirSync(instructions, { recursive: true });
+        fs.writeFileSync(path.join(instructions, 'b.md'), 'B');
+        fs.writeFileSync(path.join(instructions, 'a.md'), 'A');
+        fs.writeFileSync(path.join(layer, 'mcp.json'), '{}');
+        fs.writeFileSync(path.join(layer, 'other.txt'), 'Ignore');
+
+        const expected = fs.readdirSync(instructions, { withFileTypes: true }).map(({ name }) => ({
+            relativePath: `instructions/${name}`,
+            absolutePath: path.join(instructions, name),
+        }));
+        const nativeFs: typeof fs = require('fs');
+        const original = nativeFs.readdirSync;
+        const visits: string[] = [];
+        nativeFs.readdirSync = new Proxy(original, {
+            apply(target, thisArg, args) {
+                visits.push(args[0]);
+                return Reflect.apply(target, thisArg, args);
+            },
+        });
+        try {
+            const [resolved] = resolveLayers(
+                { metadataRepo: { localPath: 'repo' }, layers: ['core'] },
+                tmpDir,
+            );
+            assert.deepStrictEqual(visits, [layer, path.dirname(instructions), instructions]);
+            assert.deepStrictEqual(resolved.files, expected);
+            const audit = resolved.agentMetadataFiles ?? [];
+            assert.deepStrictEqual(
+                audit.filter((file) => file.relativePath !== 'mcp.json'),
+                expected,
+            );
+            assert.ok(audit.some((file) => file.relativePath === 'mcp.json'));
+            assert.ok(resolved.files.every((file) => !audit.includes(file)));
+        } finally {
+            nativeFs.readdirSync = original;
+        }
+    });
+
     it('normalizes .github-prefixed paths before classification', () => {
         const repoDir = path.join(tmpDir, '.ai', 'ai-metadata');
         fs.mkdirSync(path.join(repoDir, 'core', '.github', 'instructions'), { recursive: true });
